@@ -120,7 +120,8 @@ func (e *Engine) Capture(ev RawEvent) (Ref, error) {
 // DB 失败时保留整份归档并把整批写进一个多行 spool segment，由 DrainSpool 逐行
 // 幂等回放。批内若混入不同 source_id 直接报错，避免把不同水位混进同一批。
 //
-// P2 阶段由 MEM_EVIDENCE_BATCH 灰度开关控制，默认仍走单条 Capture。
+// 自 2026-11-27 起是 hook transcript 补写的默认路径；单条 Capture 仍保留，
+// 用于 spool 回放与显式单条写入。显式 MEM_EVIDENCE_BATCH=0 可回滚到逐条。
 func (e *Engine) CaptureBatch(evs []RawEvent) ([]Ref, error) {
 	if len(evs) == 0 {
 		return nil, nil

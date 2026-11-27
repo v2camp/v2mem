@@ -1,7 +1,7 @@
 package evidence
 
 // 方案 B P2 契约测试：批量写账、幂等重放、批内重复、失败 spool 回放。
-// 设计依据见 docs/design-write-batch.md；灰度开关在 cmd/mem/observe.go。
+// 设计依据见 docs/design-write-batch.md；开关（默认开，MEM_EVIDENCE_BATCH=0 回滚）在 cmd/mem/observe.go。
 
 import (
 	"database/sql"

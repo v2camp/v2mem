@@ -192,12 +192,11 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
   **采集必须只取 `stop`**：`obs-append` 与其共用同一个计时器，两者都取会双计均值。
   R3 已把写侧排除在「检索延迟」之外，R10 是给这部分耗时一个独立判级出口，
   不是把 R3 的口径改回去。
-  **`rows` / `batch` 字段（2026-11-19）**：`stop` 事件现在带 `rows`（本次实际写入的
-  观测行数，含 stop 标记本身）与 `batch`（本次补写是否走了 `MEM_EVIDENCE_BATCH` 的批量
-  归档路径）。此前 `obs-append` 的 `count` 恒为 0，一个窗口 3257 行观测只对应 3 个事件，
-  体量完全不可见；`batch` 则把「灰度开关有没有真的传到 hook 进程」从 `ps eww` 考古
-  变成事件自带的事实——实测 `launchctl setenv` 对**已运行**的宿主进程无效，
-  同一台机器会因「图形实例启动」与「终端启动」出现两种行为。
+  **`rows` / `batch` 字段（2026-11-19，2026-11-27 转正）**：`stop` 事件带 `rows`（本次
+  实际写入的观测行数，含 stop 标记本身）与 `batch`（本次补写是否走了批量归档路径）。
+  批量自 2026-11-27 起默认开启，仅显式 `MEM_EVIDENCE_BATCH=0` 回滚到逐条，此时
+  `batch=false`。此前 `obs-append` 的 `count` 恒为 0，一个窗口 3257 行观测只对应 3 个
+  事件，体量完全不可见；`batch` 让「这次 Stop 实际走了哪条路径」成为事件自带的事实。
 - **R11 的 1000 / 2000 帧**：`internal/store/store.go:70` 只设了 `journal_mode=WAL`、
   `busy_timeout=5000`、`synchronous=NORMAL`，未改 `wal_autocheckpoint`，即 SQLite
   默认 1000 页；超过 1000 帧只说明历史上写到过这个位置，**不等于 checkpoint 跟不上**。
@@ -365,7 +364,7 @@ B 工程刚起步」不会被混算成一个 FAIL。
 | I3 缺失 | 连接器开关被关 | 连接器管理页重新开启；**不影响 R 组**，hook 与 MCP 相互独立 |
 | R8 候选积压 | 隔离区长期未裁决 | 先看 detail 里的**按工程分组**计数，在**对应工程的会话里**就近裁决：`mem review ls --state pending --json` 先分清哪些可裁决（`reviewable=false` 的是过程叙述/助手偏好，别逐条 reject，交给 R15 的 TTL），需要单条动作时再 `mem accept` / `mem reject`（兼容保留命令）。不要跨工程批量 reject |
 | R9 载荷残留 | 蒸馏输入未按准入过滤 | 先修 `internal/proposal` 的 `Eligible` 判据（`distillOne` 旧轨已随 S12 退役，输入过滤全在 proposal 链路），再逐条 `mem reject` 清存量；只清不修会在下个窗口复现 |
-| R10 写侧延迟越线 | 单次 `Stop` 补写 transcript 过多，每条证据各做一次归档 fsync | 先看窗口内 `stop` 条数与 transcript 增量；实测瓶颈是 `writeArchive` 的逐条 fsync（占 88%），DB 事务仅占 12%，故**批量事务不是治本手段**。治本方案见 [`design-write-batch.md`](./design-write-batch.md)（批量归档，P2 已实现）：在启动宿主的环境导出 `MEM_EVIDENCE_BATCH=1` 灰度开启，默认关；实测 N=93 由 925ms 降到 58ms。**2026-11-19 复核：批量开启后生产仍约 15ms/行（748 行 9 秒），设计验收的 0.6ms/行只在小样本上成立**，故 Stop 侧另有 8s 时间预算（`transcriptStopBudget`）：超预算停在块边界、游标只推进到该处、下一次 Stop 续传，这是 20s 硬超时下的兜底，开关只算优化。`PRAGMA wal_checkpoint(TRUNCATE)` 只回收 WAL、与延迟无因果；**不要**删除归档或观测行来降耗时。注意 `Stop` hook `timeout=20s`，接近上限会阻断宿主会话 |
+| R10 写侧延迟越线 | 单次 `Stop` 补写 transcript 过多，每条证据各做一次归档 fsync | 先看窗口内 `stop` 条数与 transcript 增量；实测瓶颈是 `writeArchive` 的逐条 fsync（占 88%），DB 事务仅占 12%，故**批量事务不是治本手段**。治本方案见 [`design-write-batch.md`](./design-write-batch.md)（批量归档，P2 已实现，P3 已转正默认开启）：回滚可设 `MEM_EVIDENCE_BATCH=0`；实测 N=93 由 925ms 降到 58ms。**2026-11-19 复核：批量开启后生产仍约 15ms/行（748 行 9 秒），设计验收的 0.6ms/行只在小样本上成立**，故 Stop 侧另有 8s 时间预算（`transcriptStopBudget`）：超预算停在块边界、游标只推进到该处、下一次 Stop 续传，这是 20s 硬超时下的兜底，开关只算优化。`PRAGMA wal_checkpoint(TRUNCATE)` 只回收 WAL、与延迟无因果；**不要**删除归档或观测行来降耗时。注意 `Stop` hook `timeout=20s`，接近上限会阻断宿主会话 |
 | R11 WAL 高水位越线 | 文件不缩是常态（passive checkpoint 不收缩 `-wal`），先判是否真有滞留 | 先取三元组：`sqlite3 ~/.v2mem/mem.db "PRAGMA wal_checkpoint(PASSIVE);"`（或 `PRAGMA wal_checkpoint;`）并记下 `(busy, log, checkpointed)`——`log == checkpointed` 即无滞留，帧数只是历史高水位，**不必**清。确有滞留（`busy=1` 说明有长读事务）再查各 harness 的 `mem mcp` 长连，确认后 `PRAGMA wal_checkpoint(TRUNCATE);` 回收文件。**不要**手工删除 `mem.db-wal`——里面有尚未落盘的已提交事务；也**不要**把 R11 的帧数当作 R3 延迟的证据 |
 | R12 写侧决策断链 / 失败 | 自动蒸馏没推进，或蒸馏落了失败状态 | **只读诊断，不要重跑 `mem distill` 掩盖问题**。断链（`obs-append` 有量但 `event=distill=0`）：核对 `MEM_NO_AUTOMATION` 总闸是否被导出（S12 后它是唯一自动化开关，SessionStart 的 proposal spawn 是唯一常规写侧路径），查宿主 stderr 有无 `startDistillProc` 失败；再跑 `sqlite3 -readonly ~/.v2mem/mem.db "SELECT status,error,attempt,started_at FROM distill_runs ORDER BY started_at DESC LIMIT 20;"` 看是否真的没落 run。失败态：查 `distill_runs` 的 `error` / `attempt` 与 `evidence_bundles` 是否 `backlog` / `quarantined` 挡住后续窗口。detail 里 `rules=0` 但其他 provider 有量属正常（远端成功），不要据此回滚；detail 里零裁决 → 按 §5 R8 在对应工程会话就近裁决。quarantined 是人工出口，不计失败率；用 mem distill --quarantined 查看、--requeue 回捞 |
 | R13 注入体量越线 | 预算被调高，或 `session-start` 类码表膨胀 | 先查是否有人把 `MEM_PRECOMPACT_BUDGET` 或其他预算变量调高（`pre-compact` 单独读这个环境变量，见 `cmd/mem/hook.go:156-161` 的 `positiveEnvInt` 分支）；再查 `session-start` 的类码表是否膨胀——它恒定注入、不随库增长，是体积主项。确认是有意为之就调阈值并留记录，**不要**靠删记忆来降体积 |

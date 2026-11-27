@@ -170,8 +170,8 @@ func (e *Engine) writeArchive(ev RawEvent) (archivedSegment, error) {
 
 // writeArchiveBatch 把一批事件写成单个 segment，文件 fsync 与目录 fsync 各一次。
 //
-// seq 由调用方预分配，本函数不推进证据源水位。P1 阶段尚未接入 Engine.Capture；
-// 账本改造与灰度见 docs/design-write-batch.md。
+// seq 由调用方预分配，本函数不推进证据源水位；接入路径见 Engine.CaptureBatch
+// 与 docs/design-write-batch.md。
 func (e *Engine) writeArchiveBatch(evs []RawEvent) (archivedSegment, error) {
 	recs := make([]segmentRecord, 0, len(evs))
 	for _, ev := range evs {

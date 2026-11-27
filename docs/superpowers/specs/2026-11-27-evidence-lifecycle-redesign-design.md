@@ -178,7 +178,7 @@ memory_evidence (archive_hash, raw_locator)
 
 否决它的两条依据：
 
-1. **批量化已经写好，只差一个开关**。`Engine.CaptureBatch` 在 `cmd/mem/observe.go:501` 已接线（2026-11-27 起默认开启，`MEM_EVIDENCE_BATCH=0` 回滚）；批边界是**一次 Stop 的 transcript 增量**（均值 25.6 条 / p95 93 条），上限 200 条或 1 MiB（`observe.go:48`）。开关一转，段就从「1 条」变成「一批」，钉住一条要连带整批。
+1. **批量化已经落地并默认开启**。`Engine.CaptureBatch` 在 `cmd/mem/observe.go:501` 已接线，默认走批量（显式 `MEM_EVIDENCE_BATCH=0` 回滚到逐条）；批边界是**一次 Stop 的 transcript 增量**（均值 25.6 条 / p95 93 条），上限 200 条或 1 MiB（`observe.go:48`）。批量路径下，段就从「1 条」变成「一批」，钉住一条要连带整批。
 2. **层的独立性**。钉住意味着记忆证据继续存放在采集层目录、由采集层 GC 管生命周期；未来做轮转、压缩或备份搬迁都会波及它。
 
 这两条在 2026-11-27 均已成立（批量默认开启；快照段独立于采集层），因此采用第 4–6 节，本节仅存档。
