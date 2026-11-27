@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS distill_runs (
 -- 真正的原始字节由 internal/evidence 写到本地 gzip segment。
 CREATE TABLE IF NOT EXISTS evidence_sources (
   id           TEXT PRIMARY KEY,
-  kind         TEXT NOT NULL DEFAULT 'hook', -- hook|transcript|import|replay
+  kind         TEXT NOT NULL DEFAULT 'hook', -- hook|transcript|import|replay|snapshot
   locator      TEXT NOT NULL DEFAULT '',
   generation   INTEGER NOT NULL DEFAULT 1,
   status       TEXT NOT NULL DEFAULT 'active', -- active|rotated|deleted
