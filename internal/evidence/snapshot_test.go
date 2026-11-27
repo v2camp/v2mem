@@ -151,12 +151,23 @@ func TestSnapshotMemoriesDedupesEventUID(t *testing.T) {
 	if len(dup) != 2 {
 		t.Fatalf("锚点行数不应因去重减少: %+v", dup)
 	}
-	if dup[0].hash == r1.ArchiveHash || dup[1].hash != r2.ArchiveHash || dup[1].locator != r2.RawLocator {
-		t.Fatalf("只应改写首条、被去重的那条保持原样: %+v", dup)
+	snapHash := dup[0].hash
+	if snapHash == r1.ArchiveHash || snapHash == r2.ArchiveHash {
+		t.Fatalf("锚点必须指向新建的快照段: %+v", dup)
+	}
+	for i, a := range dup {
+		if a.hash != snapHash || a.seq != 1 || !strings.HasSuffix(a.locator, "#1") {
+			t.Fatalf("去重锚点 %d 应全部改写到快照首条（否则会继续钉住旧段）: %+v", i, a)
+		}
+	}
+	// 全部锚点（含被去重的那条）都指向快照后，下一轮必须收敛为 skipped。
+	again := mustSnapshot(t, e, []string{"mem-dup"}, false, false)
+	if again.Skipped != 1 || again.Snapshotted != 0 || again.Failed != 0 {
+		t.Fatalf("重复锚点改写后应幂等收敛: %+v", again)
 	}
 	if n := countRows(t, db, `SELECT COUNT(*) FROM evidence_archives WHERE source_id = ?`,
 		store.SnapshotSourceID("mem-dup")); n != 1 {
-		t.Fatalf("合成源下应 1 行账，got %d", n)
+		t.Fatalf("收敛后合成源下仍应只有 1 行账，got %d", n)
 	}
 
 	noUID := loadAnchors(t, db, "mem-no-uid")

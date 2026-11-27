@@ -172,8 +172,23 @@ func (s *Store) CommitMemorySnapshot(memoryID, hash, path string, rawCount int,
 	if rawCount <= 0 {
 		return 0, fmt.Errorf("raw_count 必须大于 0: %d", rawCount)
 	}
-	if len(refs) != rawCount {
-		return 0, fmt.Errorf("refs 数量与 raw_count 不一致: refs=%d raw_count=%d", len(refs), rawCount)
+	// refs 可以多于 rawCount：同一记忆内 event_uid 重复的锚点会被去重成一条记录，
+	// 但这些锚点仍必须一起改写到同一条记录上，否则它们会继续钉住旧段（永远回收不掉）。
+	// 允许“多对一”，但每条锚点只能出现一次，且 seq 必须落在段内。
+	if len(refs) == 0 {
+		return 0, errors.New("refs 不能为空")
+	}
+	seenRef := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref.Seq < 1 || ref.Seq > rawCount {
+			return 0, fmt.Errorf("refs 的 seq 超出 [1,%d]: %d", rawCount, ref.Seq)
+		}
+		key := ref.EvidenceID + "\x00" + ref.EventUID
+		if _, dup := seenRef[key]; dup {
+			return 0, fmt.Errorf("refs 重复指向同一锚点: evidence_id=%s event_uid=%s",
+				ref.EvidenceID, ref.EventUID)
+		}
+		seenRef[key] = struct{}{}
 	}
 
 	sourceID := SnapshotSourceID(memoryID)

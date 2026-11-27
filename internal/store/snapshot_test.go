@@ -338,6 +338,36 @@ func TestCommitMemorySnapshotRewritesLedgerAndAnchors(t *testing.T) {
 	}
 }
 
+// 同一 event_uid 的多个锚点会被快照去重成一条记录，但这些锚点仍要一起改写：
+// refs 允许多对一，否则被漏掉的锚点会继续钉住旧段。
+func TestCommitMemorySnapshotAllowsManyRefsToOneRecord(t *testing.T) {
+	s := newTestStore(t)
+	memID := mustAdd(t, s, "重复锚点")
+	seedMemoryEvidence(t, s, memID, "ev-1", "u-dup", "old-hash", "/archives/old.gz#1", 1, 100)
+	seedMemoryEvidence(t, s, memID, "ev-2", "u-dup", "old-hash", "/archives/old.gz#2", 2, 200)
+
+	refs := []MemorySnapshotRef{
+		{EvidenceID: "ev-1", EventUID: "u-dup", Seq: 1},
+		{EvidenceID: "ev-2", EventUID: "u-dup", Seq: 1},
+	}
+	n, err := s.CommitMemorySnapshot(memID, "snap-hash", "/archives/snap.gz", 1, 100, "c", refs)
+	if err != nil {
+		t.Fatalf("CommitMemorySnapshot: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("两个锚点都应改写，更新行数 = %d", n)
+	}
+	var rows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memory_evidence
+		WHERE memory_id = ? AND archive_hash = 'snap-hash' AND raw_locator = '/archives/snap.gz#1'`,
+		memID).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 {
+		t.Fatalf("重复锚点应全部指向快照首条，got %d", rows)
+	}
+}
+
 func TestCommitMemorySnapshotRejectsBadArgsWithoutWriting(t *testing.T) {
 	s := newTestStore(t)
 	memID := mustAdd(t, s, "参数校验")
@@ -359,8 +389,19 @@ func TestCommitMemorySnapshotRejectsBadArgsWithoutWriting(t *testing.T) {
 		{"raw_count 为 0", func() (int, error) {
 			return s.CommitMemorySnapshot(memID, "h", "/p.gz", 0, 1, "", nil)
 		}},
-		{"refs 数量不匹配", func() (int, error) {
-			return s.CommitMemorySnapshot(memID, "h", "/p.gz", 2, 1, "", ref)
+		{"refs 为空", func() (int, error) {
+			return s.CommitMemorySnapshot(memID, "h", "/p.gz", 1, 1, "", nil)
+		}},
+		{"refs seq 越界", func() (int, error) {
+			return s.CommitMemorySnapshot(memID, "h", "/p.gz", 1, 1, "",
+				[]MemorySnapshotRef{{EvidenceID: "ev-1", EventUID: "u1", Seq: 2}})
+		}},
+		{"refs 重复锚点", func() (int, error) {
+			return s.CommitMemorySnapshot(memID, "h", "/p.gz", 1, 1, "",
+				[]MemorySnapshotRef{
+					{EvidenceID: "ev-1", EventUID: "u1", Seq: 1},
+					{EvidenceID: "ev-1", EventUID: "u1", Seq: 1},
+				})
 		}},
 	}
 	for _, c := range cases {

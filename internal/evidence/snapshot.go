@@ -40,9 +40,14 @@ type SnapshotItem struct {
 
 // SnapshotReport 是一次快照调用的汇总。Records 只累加成功写账的记录数。
 type SnapshotReport struct {
-	Scanned, Snapshotted, Pending, Skipped, Failed, Records int
-	DryRun                                                  bool
-	Items                                                   []SnapshotItem
+	Scanned     int            `json:"scanned"`
+	Snapshotted int            `json:"snapshotted"`
+	Pending     int            `json:"pending"`
+	Skipped     int            `json:"skipped"`
+	Failed      int            `json:"failed"`
+	Records     int            `json:"records"`
+	DryRun      bool           `json:"dry_run"`
+	Items       []SnapshotItem `json:"items,omitempty"`
 }
 
 // SnapshotMemories 给记忆建立/刷新证据快照。
@@ -158,8 +163,10 @@ func snapshotFailed(item SnapshotItem, err error) SnapshotItem {
 
 // snapshotUpToDate 判定该记忆是否已经收敛成一段可读的快照。
 //
-// 四个条件缺一不可：唯一 archive_hash、账行 raw_count 与锚点数一致、Path/Hash
-// 非空、段文件 hash 校验通过。文件 hash 读不出来（文件被删/损坏）一律按
+// 四个条件缺一不可：唯一 archive_hash、账行 raw_count 不超过锚点数、Path/Hash
+// 非空、段文件 hash 校验通过。raw_count 允许小于锚点数——同一 event_uid 的重复
+// 锚点会被去重成一条记录，但它们都指向同一条记录；反过来 raw_count 大于锚点数
+// 说明锚点被删过，必须重建。文件 hash 读不出来（文件被删/损坏）一律按
 // 「未快照」处理，让回读阶段决定是重建还是 failed——不能在这里吞成 skipped。
 //
 // 最后再加一道来源校验：整文件 hash 对上只说明文件没变，不说明这一段是本记忆
@@ -171,7 +178,7 @@ func (e *Engine) snapshotUpToDate(memoryID string, anchors int) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("读快照状态失败: %w", err)
 	}
-	if !ok || st.Segments != 1 || st.Count != anchors || st.Path == "" || st.Hash == "" {
+	if !ok || st.Segments != 1 || st.Count <= 0 || st.Count > anchors || st.Path == "" || st.Hash == "" {
 		return false, nil
 	}
 	okHash, err := fileHashMatches(st.Path, st.Hash)
@@ -195,14 +202,20 @@ func (e *Engine) snapshotRecords(memoryID string, anchors []store.MemoryEvidence
 	recs := make([]segmentRecord, 0, len(anchors))
 	refs := make([]store.MemorySnapshotRef, 0, len(anchors))
 	verified := make(map[string]error, 2)
-	seenUID := make(map[string]struct{}, len(anchors))
+	seqByUID := make(map[string]int, len(anchors))
 	for _, anchor := range anchors {
 		// event_uid 为空的条目不参与去重（没有身份就无法判定重复）。
+		// 重复锚点不复制第二条记录，但仍要改写到首条记录上：漏掉它就会继续
+		// 钉住旧段，旧段永远进不了回收集合。
 		if anchor.EventUID != "" {
-			if _, dup := seenUID[anchor.EventUID]; dup {
+			if seq, dup := seqByUID[anchor.EventUID]; dup {
+				refs = append(refs, store.MemorySnapshotRef{
+					EvidenceID: anchor.EvidenceID,
+					EventUID:   anchor.EventUID,
+					Seq:        seq,
+				})
 				continue
 			}
-			seenUID[anchor.EventUID] = struct{}{}
 		}
 		locator := strings.TrimSpace(anchor.RawLocator)
 		if locator == "" {
@@ -233,6 +246,9 @@ func (e *Engine) snapshotRecords(memoryID string, anchors []store.MemoryEvidence
 		rec.Generation = 1
 		rec.Seq = len(recs) + 1
 		recs = append(recs, rec)
+		if anchor.EventUID != "" {
+			seqByUID[anchor.EventUID] = rec.Seq
+		}
 		refs = append(refs, store.MemorySnapshotRef{
 			EvidenceID: anchor.EvidenceID,
 			EventUID:   anchor.EventUID,
