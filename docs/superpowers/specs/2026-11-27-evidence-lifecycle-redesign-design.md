@@ -1,11 +1,22 @@
 # 证据生命周期重构设计（v2：沿用归档道）
 
-> **状态**：替换 2026-11-27 首版（`79f34cb`），待评审后进入实现计划。
+> **状态**：已定稿（2026-11-27），实施中。本版替换 2026-11-27 首版（`79f34cb`），替换原因见 §1。
 > **日期**：2026-11-27
 > **读者**：项目所有者、实现者
 > **相关**：`docs/design-data-lifecycle.md` §8.1、`docs/design-storage-layering.md`、`docs/VALUE.md`
 
 ---
+
+## 0. 决策记录
+
+**2026-11-27 项目所有者定稿**：
+
+1. **采用第 4–6 节「快照即归档段」**；第 11 节「只钉不复制」否决。
+2. **证据批量写入默认开启**；`MEM_EVIDENCE_BATCH=0` 仅作回滚开关，不再是灰度入口。
+
+否决 §11 的理由：批量默认开启后「段」= 一批（实测均值 25.6 条 / p95 93 条，上限 200 条），
+钉住一条会连带整批；且钉住等于记忆证据继续住在采集层目录、由采集层 GC 管生命周期——
+记忆证据的生死不应由采集层决定。
 
 ## 1. 为什么改掉首版
 
@@ -109,7 +120,7 @@ memory_evidence (archive_hash, raw_locator)
 | 入口 | 行为 |
 |---|---|
 | `mem repair snapshot [id...] [--all] [--dry-run] [--json]` | 手动/历史迁移；形态复用 `mem repair evidence`，无参数时 < 100 条直接全量 |
-| `mem maintain --stage=snapshot` | 加入默认维护链，位于 proposal 之后、gc 之前 |
+| `mem maintain --stage=snapshot` | 加入维护链；`maintainStageOrder` 固定为 proposal → adjudicate → consolidate → snapshot → gc（`--stage=all` 含它，默认仍是 proposal） |
 
 不做 accept 内联，也不新增 hook 注入面。
 
@@ -149,7 +160,9 @@ memory_evidence (archive_hash, raw_locator)
 4. **forget**：删记忆后快照段在下一轮 GC 被回收，`evidence_sources` 的合成源被清。
 5. **迁移**：dry-run 计数正确；执行后锚点改写、旧段失去引用。
 
-## 11. 备选：只钉不复制
+## 11. 已否决的备选：只钉不复制
+
+> **结论（2026-11-27）：不选它。** 理由见 §0；以下实测数据与两面权衡保留作史料。
 
 最小做法是**一行代码都不新增**：删 `obsRefGuard` 整条，`archiveRefGuard` 只留第 2 条。记忆证据直接钉在原采集段上，不复制。
 
@@ -163,12 +176,12 @@ memory_evidence (archive_hash, raw_locator)
 
 即「段」目前等于「一条事件」，钉住一段没有连带浪费。复制与只钉在今天的成本几乎相同：复制多写一个 4 KB 文件，同时原段可被回收，净占用≈0。
 
-不选它，赌的是两件以后的事：
+否决它的两条依据：
 
-1. **批量化已经写好，只差一个开关**。`Engine.CaptureBatch` 在 `cmd/mem/observe.go:501` 已接线，`MEM_EVIDENCE_BATCH=1` 即生效；批边界是**一次 Stop 的 transcript 增量**（均值 25.6 条 / p95 93 条），上限 200 条或 1 MiB（`observe.go:48`）。开关一转，段就从「1 条」变成「一批」，钉住一条要连带整批。
+1. **批量化已经写好，只差一个开关**。`Engine.CaptureBatch` 在 `cmd/mem/observe.go:501` 已接线（2026-11-27 起默认开启，`MEM_EVIDENCE_BATCH=0` 回滚）；批边界是**一次 Stop 的 transcript 增量**（均值 25.6 条 / p95 93 条），上限 200 条或 1 MiB（`observe.go:48`）。开关一转，段就从「1 条」变成「一批」，钉住一条要连带整批。
 2. **层的独立性**。钉住意味着记忆证据继续存放在采集层目录、由采集层 GC 管生命周期；未来做轮转、压缩或备份搬迁都会波及它。
 
-如果这两件都不打算做，直接选本方案，第 4–6 节整段去掉。
+这两条在 2026-11-27 均已成立（批量默认开启；快照段独立于采集层），因此采用第 4–6 节，本节仅存档。
 
 ## 12. 风险与已知边界
 
