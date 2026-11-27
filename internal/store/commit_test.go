@@ -394,10 +394,13 @@ func TestCommitEvidenceLinksBatch(t *testing.T) {
 	}
 }
 
-func TestGCObservationsKeepsEvidenceReferenced(t *testing.T) {
+// 观测回收与记忆证据链解耦（spec §5）：memory_evidence 指向观测的行照样被删，
+// 记忆原文由归档段承载（memory_evidence.archive_hash）。回收只动 observations，
+// memory_evidence 行与归档账本原样保留。
+func TestGCObservationsLeavesMemoryEvidenceRows(t *testing.T) {
 	s := newTestStore(t)
-	kept := captureEvidence(t, s, "uid-keep", "s", "p", "被记忆引用的观测")
-	gone := captureEvidence(t, s, "uid-gone", "s", "p", "无引用的观测")
+	byID := captureEvidence(t, s, "uid-by-id", "s", "p", "按 evidence_id 引用")
+	byUID := captureEvidence(t, s, "uid-by-uid", "s", "p", "只按 event_uid 引用")
 	old := time.Now().Add(-48 * time.Hour).Unix()
 	if _, err := s.db.Exec(`UPDATE observations SET created_at = ?`, old); err != nil {
 		t.Fatal(err)
@@ -406,67 +409,49 @@ func TestGCObservationsKeepsEvidenceReferenced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mem2, err := s.Add(AddInput{Content: "跨设备记忆", Project: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 两条口径各插一行：evidence_id 本机可解析；event_uid 对应跨设备传播形态
+	// （evidence_id 是远端 id，对不上本机观测行）。
 	if _, err := s.db.Exec(`INSERT INTO memory_evidence(
 		memory_id, evidence_id, event_uid, archive_hash, raw_locator, grade, seq, occurred_at_ns, created_at
 	) VALUES (?,?,?,?,?,?,?,?,?)`,
-		mem.ID, kept.ID, kept.EventUID, kept.ArchiveHash, kept.RawLocator, "A", kept.Seq, kept.OccurredAtNS, time.Now().Unix()); err != nil {
+		mem.ID, byID.ID, byID.EventUID, byID.ArchiveHash, byID.RawLocator, "A", byID.Seq, byID.OccurredAtNS, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-
-	// 已发窗：本用例验 memory_evidence 口径；未发窗保护另有用例
-	// （TestGCObservationsProtectsUnbundledRange），这里不混口径。
-	if _, err := s.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
-		t.Fatal(err)
-	}
-	res, err := s.GCObservations(24*time.Hour, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var keptN, goneN int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, kept.ID).Scan(&keptN); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, gone.ID).Scan(&goneN); err != nil {
-		t.Fatal(err)
-	}
-	if keptN != 1 {
-		t.Fatalf("被证据引用的观测不得删除（age+keep 两条路径都要保护），result=%+v", res)
-	}
-	if goneN != 0 {
-		t.Fatal("无引用的过期观测应被删除")
-	}
-	if res.Kept != 1 {
-		t.Fatalf("Kept 应反映真实剩余条数，got %+v", res)
-	}
-
-	// 仅按 event_uid 引用（跨设备传播形态）也必须保护。
-	s2 := newTestStore(t)
-	byUID := captureEvidence(t, s2, "uid-by-uid", "s2", "p", "只按 event_uid 引用")
-	if _, err := s2.db.Exec(`UPDATE observations SET created_at = ?`, old); err != nil {
-		t.Fatal(err)
-	}
-	mem2, err := s2.Add(AddInput{Content: "跨设备记忆", Project: "p"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s2.db.Exec(`INSERT INTO memory_evidence(
+	if _, err := s.db.Exec(`INSERT INTO memory_evidence(
 		memory_id, evidence_id, event_uid, archive_hash, raw_locator, grade, seq, occurred_at_ns, created_at
 	) VALUES (?,?,?,?,?,?,?,?,?)`,
 		mem2.ID, "remote-id", byUID.EventUID, byUID.ArchiveHash, "", "B", 1, 0, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s2.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
+
+	res, err := s.GCObservations(24*time.Hour, 50000)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s2.GCObservations(24*time.Hour, 1); err != nil {
+	var obsN, memEvN int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations`).Scan(&obsN); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := s2.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE id = ?`, byUID.ID).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memory_evidence`).Scan(&memEvN); err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatal("按 event_uid 引用的观测也必须保留")
+	if obsN != 0 || res.Deleted != 2 || res.Kept != 0 {
+		t.Fatalf("memory_evidence 不保护观测行，两条都应删除，obsN=%d res=%+v", obsN, res)
+	}
+	if memEvN != 2 {
+		t.Fatalf("回收观测不得动 memory_evidence，剩 %d 行", memEvN)
+	}
+	// 归档侧保护仍成立：账本行由 archiveRefGuard 单独判断，不被这条路径触碰。
+	var archN int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM evidence_archives`).Scan(&archN); err != nil {
+		t.Fatal(err)
+	}
+	if archN != 2 {
+		t.Fatalf("回收观测不得动归档账本，剩 %d 行", archN)
 	}
 }
 

@@ -26,11 +26,10 @@ func seedArchive(t *testing.T, s *Store, uid, hash string) EvidenceRecord {
 	return rec
 }
 
-// 只有「没有任何引用指向」的归档段才算孤儿：观测还在，段就必须留，
-// 否则读侧会显示「有证据」却打不开原始记录。
-// 夹具把序号推到已发窗（活跃序号范围为空）：未发窗的活跃段另有保护
-// （TestUnreferencedArchivesProtectsUnbundledActiveRange），不在本用例口径内。
-func TestUnreferencedArchivesOnlyReturnsSegmentsNoObservationPointsAt(t *testing.T) {
+// 观测不是引用：观测行按 30 天窗口回收，即便它还指向某个段，也不钉住归档。
+// 归档的可回收资格只看 memory_evidence.archive_hash（唯一红线）。
+// 夹具保留一条指向 h1 的观测、删掉 h2 的观测，两段都应进回收集合。
+func TestUnreferencedArchivesIgnoresObservations(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u1", "h1")
 	seedArchive(t, s, "u2", "h2")
@@ -38,30 +37,31 @@ func TestUnreferencedArchivesOnlyReturnsSegmentsNoObservationPointsAt(t *testing
 	if _, err := s.db.Exec(`DELETE FROM observations WHERE archive_hash = 'h2'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
-		t.Fatal(err)
-	}
 
 	got, err := s.UnreferencedArchives(time.Now().Unix() + 60)
 	if err != nil {
 		t.Fatalf("UnreferencedArchives: %v", err)
 	}
-	if len(got) != 1 {
-		t.Fatalf("孤儿段 = %d，期望 1（h2）: %+v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("观测不保护归档，两段都该回收，got %d: %+v", len(got), got)
 	}
-	if got[0].Hash != "h2" || got[0].RawCount != 1 || got[0].ByteSize != 128 {
-		t.Fatalf("孤儿段字段不对: %+v", got[0])
+	byHash := map[string]ArchivedSegment{}
+	for _, seg := range got {
+		byHash[seg.Hash] = seg
+	}
+	if seg, ok := byHash["h2"]; !ok || seg.RawCount != 1 || seg.ByteSize != 128 {
+		t.Fatalf("孤儿段字段不对: %+v", got)
+	}
+	if _, ok := byHash["h1"]; !ok {
+		t.Fatalf("观测还指向的 h1 也不再受保护，应出现在集合里: %+v", got)
 	}
 }
 
 // cutoff 是写入保护期：刚写入的段不参与回收，避免和正在提交的捕获撞车
-// （真实顺序是「先落归档文件，再写账」，中间那一瞬段是孤儿的）。
+// （真实顺序是「先落归档文件，再写账」）。
 func TestUnreferencedArchivesRespectsWriteWindow(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u1", "h1")
-	if _, err := s.db.Exec(`DELETE FROM observations WHERE archive_hash = 'h1'`); err != nil {
-		t.Fatal(err)
-	}
 	got, err := s.UnreferencedArchives(0) // 1970 之前创建的段才回收 → 一条都不该有
 	if err != nil {
 		t.Fatalf("UnreferencedArchives: %v", err)
@@ -144,18 +144,14 @@ func TestDeleteEmptyEvidenceSourcesKeepsSourcesWithHistory(t *testing.T) {
 	}
 }
 
-// 引用保护扩集口径（docs/design-data-lifecycle §8.1）：memory_evidence.archive_hash
+// 唯一红线（docs/design-data-lifecycle §8.1 + spec §5）：memory_evidence.archive_hash
 // 是最终记忆的证据链锚点。观测行被回收（或本机只有同步来的记忆证据链）后，
-// 归档仍被它引用就绝不能进回收集合；无任何引用的段照常回收。
+// 归档仍被它引用就绝不能进回收集合；无任何记忆证据的段照常回收。
 func TestUnreferencedArchivesProtectsMemoryEvidence(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u-mem", "h-mem")
 	seedArchive(t, s, "u-free", "h-free")
 	if _, err := s.db.Exec(`DELETE FROM observations`); err != nil {
-		t.Fatal(err)
-	}
-	// 已发窗完毕（活跃序号范围为空）：把「memory_evidence 引用」这一个口径单独拎出来验。
-	if _, err := s.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
 		t.Fatal(err)
 	}
 	memID := mustAdd(t, s, "被证据链钉住的记忆")
@@ -174,21 +170,17 @@ func TestUnreferencedArchivesProtectsMemoryEvidence(t *testing.T) {
 	}
 }
 
-// 引用保护扩集口径：candidate_evidence.archive_hash 指向的归档不许回收。
-// 候选可能长期 pending（甚至终态行还没到保留期），它的证据链不能被 GC 挖断——
-// GCObservations 不看 candidate_evidence，观测被回收后归档只剩这一条引用。
-func TestUnreferencedArchivesProtectsCandidateEvidence(t *testing.T) {
+// 候选不是引用：candidate_evidence.archive_hash 不钉住归档（spec §3 非目标：
+// 不为 pending 候选保留原文）。候选摘要超龄即丢是已接受的代价，因此 h-cand
+// 必须照常进回收集合。
+func TestUnreferencedArchivesIgnoresCandidateEvidence(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u-cand", "h-cand")
 	if _, err := s.db.Exec(`DELETE FROM observations`); err != nil {
 		t.Fatal(err)
 	}
-	// 已发窗完毕：只剩 candidate_evidence 一个引用方，验证的就是这一条口径。
-	if _, err := s.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
-		t.Fatal(err)
-	}
 	cand, err := s.InsertCandidate(CandidateInput{
-		SessionID: "s", Kind: "decision", Content: "决定：候选证据链必须保留", Source: "distill",
+		SessionID: "s", Kind: "decision", Content: "决定：候选不保留原文", Source: "distill",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -205,15 +197,14 @@ func TestUnreferencedArchivesProtectsCandidateEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnreferencedArchives: %v", err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("candidate_evidence 引用的 h-cand 不该出现在集合里，got %+v", got)
+	if len(got) != 1 || got[0].Hash != "h-cand" {
+		t.Fatalf("candidate_evidence 不保护归档，h-cand 应照常回收，got %+v", got)
 	}
 }
 
-// 引用保护扩集口径：未 Bundle 化的活跃序号范围（per-source seq ∈ (cursor_seq, last_seq]）
-// 对应的归档不许回收。观测行可能已被 GCObservations 按年龄回收，但这些序号还没发过
-// Bundle——段是这些事件仅存的原始字节，删了就是永久丢证据（设计 §9「活跃范围可能被 GC」）。
-func TestUnreferencedArchivesProtectsUnbundledActiveRange(t *testing.T) {
+// 未发窗的活跃序号范围不钉住归档：观测行消失后段就是孤儿，与 cursor_seq /
+// last_seq 无关。这里故意保持 cursor_seq=0（未发窗），验证段照常回收。
+func TestUnreferencedArchivesIgnoresUnbundledActiveRange(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u-act", "h-active") // src-a seq 1，cursor_seq=0 → 未发窗
 	if _, err := s.db.Exec(`DELETE FROM observations`); err != nil {
@@ -224,15 +215,14 @@ func TestUnreferencedArchivesProtectsUnbundledActiveRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnreferencedArchives: %v", err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("未发窗活跃段 h-active 不该出现在集合里，got %+v", got)
+	if len(got) != 1 || got[0].Hash != "h-active" {
+		t.Fatalf("活跃范围不保护归档，h-active 应照常回收，got %+v", got)
 	}
 }
 
-// 引用保护扩集口径：被 evidence_bundle_items 引用的观测对应归档不许回收。
-// 观测行被回收后 item 仍钉着证据身份，读侧要能回放 Bundle 的原始字节；
-// 完成 Bundle 的保留回收是后续切片的事，本切片宁可多保护。
-func TestUnreferencedArchivesProtectsBundleItemEvidence(t *testing.T) {
+// Bundle 不是引用：evidence_bundle_items 是有界保留的派生物，不钉住归档。
+// 观测行被回收、Bundle item 仍指向证据身份时，段照样回收。
+func TestUnreferencedArchivesIgnoresBundleItemEvidence(t *testing.T) {
 	s := newTestStore(t)
 	rec := seedArchive(t, s, "u-bun", "h-bun")
 	// 真实发窗：NextEvidenceBundle 写 bundle + item 并把 cursor 推到 to_seq。
@@ -248,8 +238,8 @@ func TestUnreferencedArchivesProtectsBundleItemEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnreferencedArchives: %v", err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("bundle item（%s）引用的 h-bun 不该出现在集合里，got %+v", rec.ID, got)
+	if len(got) != 1 || got[0].Hash != "h-bun" {
+		t.Fatalf("bundle item（%s）不保护归档，h-bun 应照常回收，got %+v", rec.ID, got)
 	}
 }
 
@@ -301,15 +291,13 @@ func TestGCCandidatesLeavesNoOrphanEdges(t *testing.T) {
 }
 
 // ReferencedArchives 是 UnreferencedArchives 的引用侧补集（不带写入保护期）：
-// GCEvidence 删除前拿它做保留集回读校验，两侧必须互补成全量段。
+// 补集口径就是 memory_evidence.archive_hash。GCEvidence 删除前拿它做保留集
+// 回读校验，两侧必须互补成全量段。
 func TestReferencedArchivesComplementsUnreferencedSet(t *testing.T) {
 	s := newTestStore(t)
 	seedArchive(t, s, "u-mem", "h-mem")
 	seedArchive(t, s, "u-free", "h-free")
 	if _, err := s.db.Exec(`DELETE FROM observations`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`UPDATE evidence_sources SET cursor_seq = last_seq`); err != nil {
 		t.Fatal(err)
 	}
 	memID := mustAdd(t, s, "钉住 h-mem")
