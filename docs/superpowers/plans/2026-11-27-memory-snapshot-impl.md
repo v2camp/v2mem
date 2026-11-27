@@ -117,5 +117,5 @@ func (e *Engine) SnapshotMemories(ids []string, all, dryRun bool) (*SnapshotRepo
 
 ## 6. 回滚
 
-- 批量：`MEM_EVIDENCE_BATCH=0`。
+- 批量：`MEM_EVIDENCE_BATCH=0` 仅作回滚（默认开启）。
 - 快照：删 `memsnap:` 源与账行前先备份库（`mem gc` 已有备份机制）；快照段本身是普通归档文件，不引入新格式。
