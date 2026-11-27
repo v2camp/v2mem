@@ -155,7 +155,7 @@ memory_evidence (archive_hash, raw_locator)
 ## 10. 测试
 
 1. **单元**：N 条记录合成 1 段；合成源命名与 `UNIQUE` 约束；重复执行幂等（不新增段/源）。
-2. **关键 e2e**：accept → 快照 → 删除全部 `observations` 与非快照归档 → `mem show` 仍读到完整原文。
+2. **关键 e2e**：accept → 快照 → 删除全部 `observations` 与非快照归档 → `mem audit --read-ref` 仍读回完整原文。
 3. **GC 边界**：30 天前后各一组；断言快照段一条不少、非记忆引用的段到期清零。
 4. **forget**：删记忆后快照段在下一轮 GC 被回收，`evidence_sources` 的合成源被清。
 5. **迁移**：dry-run 计数正确；执行后锚点改写、旧段失去引用。
@@ -192,7 +192,7 @@ memory_evidence (archive_hash, raw_locator)
 
 ## 13. 验收
 
-- 删除全部 `observations` 与非快照归档后，任意记忆的原文仍可通过 `mem show` 读到。
+- 删除全部 `observations` 与非快照归档后，任意记忆的原文仍可通过 `mem audit --read-ref` 读到。
 - 30 天到期后观测与非记忆归档归零，快照段一条不少；每轮 GC 的保留集校验通过。
 - `mem repair snapshot --dry-run` 从「1 条待快照」变为「0 条」。
 - 覆盖率门禁不降标。

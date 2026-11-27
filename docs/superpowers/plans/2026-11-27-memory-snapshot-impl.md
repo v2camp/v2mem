@@ -108,7 +108,7 @@ func (e *Engine) SnapshotMemories(ids []string, all, dryRun bool) (*SnapshotRepo
 
 ## 5. 验收（G + 主 agent）
 
-1. accept → `mem repair snapshot` → 删除全部 `observations` 与非快照归档 → `mem measure --read-ref <memory_evidence.raw_locator> --hash <archive_hash>` 仍读回原始字节。
+1. accept → `mem repair snapshot` → 删除全部 `observations` 与非快照归档 → `mem audit --read-ref <memory_evidence.raw_locator> --hash <archive_hash>` 仍读回原始字节。
 2. 重复执行 `mem repair snapshot` → `skipped`，不新增段/源/账行。
 3. 30 天边界：观测按龄归零；快照段一条不少；每轮 GC 保留集校验通过。
 4. `mem forget` → GC 后快照段回收、`memsnap:` 合成源被清。
