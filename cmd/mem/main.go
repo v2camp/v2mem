@@ -50,6 +50,7 @@ const usageText = `v2mem (mem) — 个人 Agent 记忆系统
   mem reject <id|前缀>             拒绝候选
   mem review ls [选项]             复核队列（只读四态）：pending 待判定 / summary 未审核摘要 / quarantined 隔离 / failed 失败
   mem repair evidence [id...]     补证据链（幂等）：单条/批量/--all；--dry-run 只报告
+  mem repair snapshot [id...]     复制证据快照（幂等）：单条/批量/--all；--dry-run 只预演
   mem sync   <远端url> [分支]       跨设备 git 同步：pull → 三方合并 → push（冲突可 --abort 复原）
   mem hook   [选项]                 harness 钩子入口（读 stdin JSON，输出注入内容）
   mem harness [--json]              列出各工具的接入方式与检测结果
@@ -108,7 +109,7 @@ gc 选项:
 
 maintain 选项:
   --catch-up            故障恢复模式：与默认行为等价（保留给 Harness / SOP 明示）
-  --stage <s>           阶段：proposal|adjudicate|consolidate|gc|all（默认 proposal；逗号可多选，顺序固定）
+  --stage <s>           阶段：proposal|adjudicate|consolidate|snapshot|gc|all（默认 proposal；逗号可多选，顺序固定）
   --model-auto          阶段含 proposal 时在之后追加自动裁决（默认关；adjudicate 需同时给）
   --adjudicate-scope <s> 裁决范围：this-run（只本轮 Bundle，默认）| all（全部 pending）
   --max-bundles <n>     本次最多处理几个 Bundle（默认 20）
@@ -142,7 +143,7 @@ hook 选项:
 
 兼容保留（下一轮随 P4/灰度删除）:
   accept / reject / judge / distill / gc / consolidate 仍可用，但只作人工运维与灾备兜底；
-  常规维护主入口是 mem maintain --stage=proposal|adjudicate|consolidate|gc|all。
+  常规维护主入口是 mem maintain --stage=proposal|adjudicate|consolidate|snapshot|gc|all。
 `
 
 // knownSubcommands 是子命令的**唯一清单**。

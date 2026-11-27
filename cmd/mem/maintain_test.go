@@ -759,7 +759,7 @@ func TestMaintainModelAutoEndToEndFlow(t *testing.T) {
 	}
 }
 
-// ---------- S15：maintain --stage 全阶段（proposal/adjudicate/consolidate/gc） ----------
+// ---------- S15：maintain --stage 全阶段（proposal/adjudicate/consolidate/snapshot/gc） ----------
 
 // stageNames 按报告顺序取出 stages[].name。
 func stageNames(got map[string]any) []string {
@@ -804,6 +804,63 @@ func TestMaintainStageRejectsUnknownValue(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--stage") {
 		t.Fatalf("未知 --stage 应报用法错误，got %v", err)
+	}
+}
+
+// 阶段解析：默认仍是 proposal；all 含 snapshot；顺序由 maintainStageOrder 决定；
+// 非法值与 all 混用都必须把 snapshot 列进可用阶段/已包含阶段。
+func TestParseMaintainStagesSnapshot(t *testing.T) {
+	cases := []struct {
+		spec      string
+		modelAuto bool
+		want      []string
+	}{
+		{"", false, []string{"proposal"}},
+		{"snapshot", false, []string{"snapshot"}},
+		{"gc,snapshot", false, []string{"snapshot", "gc"}},
+		{"all", false, []string{"proposal", "consolidate", "snapshot", "gc"}},
+		{"all", true, []string{"proposal", "adjudicate", "consolidate", "snapshot", "gc"}},
+	}
+	for _, c := range cases {
+		got, err := parseMaintainStages(c.spec, c.modelAuto)
+		if err != nil {
+			t.Fatalf("parseMaintainStages(%q): %v", c.spec, err)
+		}
+		if strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Fatalf("parseMaintainStages(%q) = %v，期望 %v", c.spec, got, c.want)
+		}
+	}
+
+	for _, spec := range []string{"bogus", "all,proposal"} {
+		if _, err := parseMaintainStages(spec, false); err == nil || !strings.Contains(err.Error(), "snapshot") {
+			t.Fatalf("parseMaintainStages(%q) 的报错文案应列出 snapshot，got %v", spec, err)
+		}
+	}
+}
+
+// snapshot 单阶段 dry-run：无记忆证据时标 skipped/ok，而不是把空库当错误。
+func TestMaintainStageSnapshotDryRunEmpty(t *testing.T) {
+	db := testDB(t)
+	out, err := captureStdout(t, func() error {
+		return cmdMaintain([]string{"--db", db, "--stage", "snapshot", "--dry-run", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("maintain --stage=snapshot --dry-run: %v\n%s", err, out)
+	}
+	got := decodeJSONOut(t, out)
+	if names := stageNames(got); len(names) != 1 || names[0] != "snapshot" {
+		t.Fatalf("只应跑 snapshot，got %v\n%s", names, out)
+	}
+	entry := stageEntry(got, "snapshot")
+	if entry == nil || entry["status"] != "skipped" {
+		t.Fatalf("无记忆时 snapshot 应标 skipped：%v", entry)
+	}
+	counts := stageCounts(t, got, "snapshot")
+	if num(counts, "scanned") != 0 || num(counts, "snapshotted") != 0 || num(counts, "failed") != 0 {
+		t.Fatalf("空库计数应全 0：%v", counts)
+	}
+	if _, ok := readLastOK(t, db); ok {
+		t.Fatal("dry-run 不得写 maintain:last_ok")
 	}
 }
 
@@ -928,7 +985,7 @@ func TestMaintainStageAllOrderWithModelAuto(t *testing.T) {
 		t.Fatalf("maintain --stage=all: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "adjudicate", "consolidate", "gc"}
+	want := []string{"proposal", "adjudicate", "consolidate", "snapshot", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
@@ -953,7 +1010,7 @@ func TestMaintainStageAllWithoutModelAutoSkipsAdjudicate(t *testing.T) {
 		t.Fatalf("maintain --stage=all: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "consolidate", "gc"}
+	want := []string{"proposal", "consolidate", "snapshot", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
@@ -1026,12 +1083,15 @@ func TestMaintainStageAllDryRunWritesNothing(t *testing.T) {
 		t.Fatalf("maintain --stage=all --dry-run: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "adjudicate", "consolidate", "gc"}
+	want := []string{"proposal", "adjudicate", "consolidate", "snapshot", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
 	if entry := stageEntry(got, "consolidate"); entry["status"] != "skipped" {
 		t.Fatalf("consolidate 无预览模式，dry-run 应标 skipped：%v", entry)
+	}
+	if entry := stageEntry(got, "snapshot"); entry["status"] != "skipped" {
+		t.Fatalf("无记忆证据时 snapshot 应标 skipped：%v", entry)
 	}
 	if n := pendingCandidates(t, db, ""); n != beforePending {
 		t.Fatalf("dry-run 不得产生候选：前 %d 后 %d", beforePending, n)
