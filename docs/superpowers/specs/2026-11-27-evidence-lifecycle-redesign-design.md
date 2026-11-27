@@ -1,155 +1,172 @@
-# 证据生命周期重构设计
+# 证据生命周期重构设计（v2：沿用归档道）
 
-> **状态**：设计已确认，待评审后进入实现计划。
+> **状态**：替换 2026-11-27 首版（`79f34cb`），待评审后进入实现计划。
 > **日期**：2026-11-27
 > **读者**：项目所有者、实现者
-> **相关**：`docs/design-data-lifecycle.md`（现行生命周期与 §8.1 顺序铁律）、
-> `docs/design-storage-layering.md`（账与正文分离）、`docs/VALUE.md`（红线）
+> **相关**：`docs/design-data-lifecycle.md` §8.1、`docs/design-storage-layering.md`、`docs/VALUE.md`
 
 ---
 
-## 1. 问题：未发窗保护造成的回收死锁
+## 1. 为什么改掉首版
 
-本机库实测（2026-11-27）：
+首版方案（新增 `internal/memevidence` 包、新目录、新锚点列、迁移闸门）建立在两个被代码证伪的前提上：
 
-| 表 | 行数 | 时间跨度 | 当前可删 |
-|---|---|---|---|
-| `observations` | 5559 | 14.2 天 | 0 |
-| `evidence_archives` | 5559 | 14.2 天 | 0 |
+| 首版前提 | 代码事实 |
+|---|---|
+| §8.1「生产回读证明」尚未完成，故不能开 GC | 已实现：`internal/evidence/gc.go:70` 起，每轮 GC 先对**全部保留集**逐段 `VerifyRef`，任一失败即整轮拒删；`GCEvidenceBackup` 还带备份 + manifest |
+| 归档写入需要新建一套 gzip + 内容寻址 + 行定位 | 已实现：`internal/evidence/archive.go:83-165` 写 `<sha256>.jsonl.gz`（临时文件 → fsync → rename），`archive.go:236` 按 `path#seq` 读回 |
+| 记忆证据需要新的 `snapshot_hash` / `snapshot_ref` 锚点 | 不需要：`memory_evidence.archive_hash` + `raw_locator` 就是锚点，指向哪一段即可 |
 
-原因不是年龄（最老 14.2 天，未到 30 天门槛），而是 **98% 的观测落在 `(cursor_seq, last_seq]` 未发窗范围内**：72 个证据源里只有 1 个 transcript 源被消费过，其余 35 个 transcript 源 `cursor_seq=0`、`last_seq` 累计 5319 条。
+首版还隐含一个未验证的因果：把「98% 观测受未发窗保护」当成「消费链追不上」。实际是 `maintain:last_ok` 从未有记录——消费链一次都没跑过。在存储层为它建永久副本，是最贵的兜底方式。
 
-现行 `obsRefGuard` / `archiveRefGuard` 把「未消费」列为保护理由，于是：
+## 2. 问题
 
-- 不跑 distill → cursor 不推进 → 观测是「未消费证据」→ 永不删；
-- 观测不删 → 归档永远有引用 → 归档永不删；
-- `mem maintain --stage=gc` 只回收终态账，不碰这两张表。
+- 观测被 `obsRefGuard` 的「未发窗 / 被候选引用」钉死，归档又被观测钉死 → 两张表当前可删量均为 0，连 5 万条上限也被同一个 guard 挡死。
+- 一旦放开引用保护，`memory_evidence.archive_hash` 指向的共享归档会在 30 天后消失，记忆证据链断裂。
 
-结果是磁盘增长只受采集量约束，不受时间或容量约束。按 391 条/天估算，5 万条上限约 114 天后触发，归档届时约 200 MB。
-
-## 2. 目标与非目标
+## 3. 目标与非目标
 
 **目标**
 
-1. 观测与归档按固定保留期回收，到期时间与可预期性明确。
-2. 最终记忆的证据链**永久可追**：归档被删后仍能读到完整原文。
-3. pending 候选在模型可用时当轮清零；模型不可用时显式告知用户，不静默吞掉。
-4. 把 §8.1 的顺序铁律从「GC 前置流程」重构为「写入时已完成的验证」。
+1. 观测按固定 30 天回收；非记忆引用的归档在失去观测后转为孤儿，随下一轮 GC 回收。两者都不看消费状态。
+2. 记忆证据链永久可追：归档到期后，记忆仍能读到完整原文。
+3. 实现面只落在现有机制上：不新增存储层、不新增锚点列、不改 accept 事务。
 
 **非目标**
 
-- 不为 pending 候选单独保留原始证据（靠及时流转而非存储兜底）。
-- 不改记忆正文的规则化契约（见 `feat/memory-identity-and-rule` 已合入内容）。
-- 不引入常驻进程或自动调度（沿用「唤醒后追赶」语义）。
+- 不为 pending 候选单独保留原文（超龄即丢，摘要仍在）。
+- 不改记忆正文的规则化契约（已合入 `feat/memory-identity-and-rule`）。
+- 不引入常驻进程或调度。
 
-## 3. 已确认的设计决策
+## 4. 核心方案：快照即归档段
 
-| 编号 | 决策 | 选择 |
-|---|---|---|
-| D1 | §8.1 顺序铁律是否可重构 | 可重构，它是手段不是目的 |
-| D2 | 新设计的不变量 | **记忆证据链永久可追**；观测/归档可按龄回收 |
-| D3 | 证据固化形态 | **完整证据副本**（记忆专属 gzip 快照包） |
-| D4 | 回收条件 | **超龄即可回收**，不看消费状态 |
-| D5 | 模型不可用的兜底 | hooks 向 Harness 对话框反馈错误，让用户及时处理；不伪造裁决 |
+**一段只被一条记忆引用的归档段，就是快照。** 不需要第二种文件格式、第二个目录、第二套读路径。
 
-## 4. 架构：三层生命周期
+| 首版要做的事 | 本版 |
+|---|---|
+| 新建 `internal/memevidence` 包（gzip / 内容寻址 / `#seq` 定位 / fsync） | 复用 `evidence.writeArchiveRecords`，只需新增一个导出方法 |
+| 新目录 `~/.v2mem/memory-evidence/` | 复用 `~/.v2mem/evidence/archives/` |
+| 新列 `snapshot_hash` / `snapshot_ref` | 复用 `archive_hash` / `raw_locator` |
+| 新的孤儿文件清扫 | 复用 `scanArchiveDir` 的「账本外残段」清扫 |
+| 迁移闸门 `snapshot_backfill_done` | 不需要：未迁移的行指向旧共享段，被 `archiveRefGuard` 第 2 条钉住，天然安全 |
 
-| 层 | 对象 | 职责 | 保留 |
-|---|---|---|---|
-| 采集层 | `observations`、`evidence_archives` | 原样落盘、内容寻址，只负责「采到了」 | 固定 30 天，到期回收；保留 1h 写入保护 |
-| 处理层 | `candidates`、Bundle | 提炼与裁决，短生命周期 | 沿用 90 天 / 30 天终态策略 |
-| 记忆层 | `memories`、`memory_evidence`、快照包 | 永久事实与证据 | 记忆在，证据在 |
+### 4.1 快照段的账务形态
 
-关键变化：`memory_evidence` 不再只靠 `archive_hash` 指向共享归档，而是记自己的快照锚点。共享归档删除不再造成证据悬空。
+`evidence_archives.source_id` 有外键到 `evidence_sources(id)`，且有 `UNIQUE(source_id, generation, from_seq)`。因此每条记忆的快照配一个合成源：
 
-### 4.1 组件边界
+| 字段 | 值 |
+|---|---|
+| `evidence_sources.id` | `memsnap:<memory_id>` |
+| `kind` | `snapshot` |
+| `generation` | `1` |
+| `from_seq` / `to_seq` | `1` / `len(records)` |
+| `cursor_seq` / `last_seq` | `len(records)` / `len(records)`（标成已消费，不进「未消费证据」口径） |
+| `evidence_archives.from_seq` / `to_seq` / `raw_count` | 同上 |
 
-新增 `internal/memevidence` 包，单一职责：快照的写、读、内容寻址与校验。
+一条记忆 = 一段 = 一行账 = 一个合成源。同一条原文被 N 条记忆引用就存 N 份——用可读性换掉去重逻辑，量级可忽略。
 
-- 输入：`[]EvidenceRecord`（含 `archive_hash`、`raw_ref`、`event_uid`、`grade`、`occurred_at_ns`）。
-- 输出：`{snapshot_hash, snapshot_ref}`，以及可选的原文读取接口 `Read(snapshot_hash, ref)`。
-- 依赖：`internal/evidence` 的归档回读能力；不依赖 `store`。
-- `store` 只存锚点，不管理文件；CLI/MCP 复用同一 store API。
-
-## 5. 数据流：accept 时的证据固化
+### 4.2 写入顺序
 
 ```
-candidate_evidence (archive_hash / raw_ref)
-  → ReadArchiveRecord 回读原文，校验 archive_hash
-  → 组装快照行：
-    {event_uid, project, grade, occurred_at_ns, raw, source_archive_hash}
-  → gzip + 内容寻址命名
-    ~/.v2mem/memory-evidence/<sha256>.jsonl.gz
-  → memory_evidence 写 snapshot_hash + snapshot_ref（包内行号）
-  → 与候选状态更新同一事务提交
+memory_evidence (archive_hash, raw_locator)
+  → evidence.ReadArchiveRecord(raw_locator) 逐条回读
+  → 去重（同 memory 内按 event_uid）
+  → writeArchiveRecords 落成新段（fsync + rename，返回 hash/path）
+  → 单事务：
+       upsert evidence_sources(memsnap:<mid>)
+       删旧账行（若该记忆已有快照段）
+       插新账行
+       UPDATE memory_evidence 指向新 hash + 新 locator
 ```
 
-- `source_archive_hash` 只作来源标注，不参与任何引用判定；归档删除后它只是一个历史坐标。
-- 内容寻址天然去重：同一原文被多条记忆引用只落一份文件。
-- **顺序铁律的新形态**：每次固化都是一次带校验的生产回读，`写入时回读校验 → 快照落盘 → 按龄回收`。备份保留为破坏性操作兜底，但不再是开 GC 的前置条件。
+- 回读失败 → 本轮不动这条记忆的锚点，旧段仍被钉住，不产生悬空。
+- 文件已落、事务失败 → 文件成为「账本外残段」，`scanArchiveDir` 在 1h 写入保护期后清扫。
+- 重复执行是幂等的：已是快照段的记忆直接跳过，不重写。
 
-## 6. 回收规则
+### 4.3 为什么不在 accept 里做
 
-| 对象 | 规则 | 相对现状 |
+`internal/evidence` 依赖 `internal/store`（`evidence.New(st)`），store 无法反向调用。硬要在 `commitAcceptView` 里固化，只能在 Store 上开一个函数型注入点，或把 gzip 写入复制进 store——两者都比「接受后由维护链快照」更重。
+
+延后不产生风险：从 accept 到首次快照之间，`memory_evidence` 指向共享段，而 `archiveRefGuard` 第 2 条**恰好**把它钉住。这个窗口里唯一的变化是「多占一段的磁盘」，不是「可能丢证据」。
+
+## 5. 回收规则
+
+只有两处净变化，都是**删**：
+
+| 位置 | 现状 | 改为 |
 |---|---|---|
-| `observations` | `created_at < 30 天` → 删 | 去掉 `obsRefGuard` 的引用/未发窗判定 |
-| `evidence_archives` | `created_at < 30 天` → 删账行 + 磁盘文件 | 去掉 `archiveRefGuard`；保留 1h 写入保护 |
-| 记忆快照包 | 不按龄回收，随记忆生命周期 | 新增；withdraw 不删，硬删除时按引用清理 |
-| `candidates` / Bundle | 沿用现有 90 天 / 30 天终态策略 | 不变 |
+| `obsRefGuard`（`internal/store/observe.go:269-282`） | 记忆/候选/Bundle/未发窗四类保护 | 整体删除，`GCObservations` 按 30 天年龄 + 5 万条上限回收 |
+| `archiveRefGuard`（`internal/store/evidence_gc.go:46`） | 五类引用保护 | 只保留第 2 条（`memory_evidence.archive_hash`） |
 
-接受代价：pending 候选超龄后原始证据会丢，摘要仍在。靠第 7 节的流转机制避免它成为常态。
+`GCEvidence` 的 cutoff 不变（1 小时写入保护期，不是年龄门槛）：归档段的回收资格仍由「无引用」决定，只是观测行消失后它们自然成为孤儿，时点因此跟随 30 天观测保留期。
 
-## 7. pending 流转机制
+**顺带的好处**：改动后「保留集」就等于「记忆证据段」。`GCEvidenceBackup` 的 step 0 每轮都验这些段读得回，§8.1 从「开 GC 前证明一次」变成「每轮持续证明」，比首版把校验前移到 accept 更强。
 
-- `adjudicate` 从 opt-in 变为维护链的**默认必跑阶段**：每次 hook 触发后的维护窗口都尝试清空 pending。
-- 模型可用：按现有 `--model-auto` 流程裁决全部 pending，写最终记忆 + 人工事后审核。
-- 模型不可用：不伪造裁决、不静默跳过。通过 `SessionStart` 提示行通道向 Harness 对话框注入
-  「N 条 pending 未裁决：模型不可用，请处理」，用户处理后下次触发自动补裁。
-- 复用现有 `markMaintainFail` / touch-line 通道，不新增注入面，不阻断宿主。
-- 跨设备导出/导入时，快照原文随 JSONL 携带：导出阶段临时把原文嵌入
-  `memory_evidence.snapshot_raw` 字段（**仅导出格式，不是 DB 列**），import 时按原文
-  重建本地快照文件；否则 `mem sync` 会制造「记忆在、证据不在」的设备差异。
+两处常量的注释必须同时改写：它们现在的措辞是「放宽任何一条都等于让自动 GC 挖断还在用的证据链」，改动后唯一红线只剩 `memory_evidence`，不改注释就是让下一个人读到与代码相反的规则。`retention.go:16` 里引用该口径的注释同理。
+
+## 6. 触发点
+
+| 入口 | 行为 |
+|---|---|
+| `mem repair snapshot [id...] [--all] [--dry-run] [--json]` | 手动/历史迁移；形态复用 `mem repair evidence`，无参数时 < 100 条直接全量 |
+| `mem maintain --stage=snapshot` | 加入默认维护链，位于 proposal 之后、gc 之前 |
+
+不做 accept 内联，也不新增 hook 注入面。
+
+## 7. pending 流转（独立议题，可单独落地）
+
+存储改动本身不要求 pending 清零。以下来自已确认的 D5，实施时可拆成独立提交：
+
+- `adjudicate` 设为维护链默认阶段，模型可用时当轮清空 pending。
+- 模型不可用时通过现有 `markMaintainFail` / 提示行通道告知用户，不伪造裁决。
+- 若评审认为它扩大了本次改动面，先行落地第 4–6 节，本项另开一支。
 
 ## 8. 错误处理
 
 | 场景 | 行为 |
 |---|---|
-| 归档回读失败 / `archive_hash` 不匹配 | accept 整笔回滚，候选保持 pending，记审计；连续失败进 `quarantined` |
-| 快照写盘失败 | 同一事务回滚，不留「记忆有、证据无」的半状态 |
-| 部分证据回读失败 | 整条候选拒绝，不做部分固化 |
-| DB 提交失败但文件已落 | 内容寻址文件成为孤儿，按引用清理：维护时删除无任何 `memory_evidence.snapshot_hash` 指向的包 |
-| 快照迁移未完成 | `db_meta.snapshot_backfill_done` 未置位时，回收入口拒绝执行 |
-| 模型不可用 | hook 提示，pending 保留，不伪造终态 |
+| 回读失败 / hash 不匹配 | 该记忆本轮跳过，锚点不动（原段仍被钉住），计入 `failed` |
+| 写盘失败 | 同上，不改锚点 |
+| 账行或锚点更新失败 | 事务回滚；新文件成残段，按 1h 保护期清扫 |
+| 合成源存在但段已丢失 | 视为未快照，重建 |
+| 记忆被 forget | 无需专门代码：证据行消失 → 段失去引用 → 按龄回收；`DeleteEmptyEvidenceSources` 清掉合成源 |
 
-## 9. 迁移路径
+## 9. 迁移
 
-新增 `mem repair snapshot`：回读归档 → 写快照 → 回填 `snapshot_hash` / `snapshot_ref`。
+现有 1 条记忆（`f0971547`）的 `memory_evidence` 指向共享段 `1436aee1…`。
 
-- 形态复用已合入的 `mem repair evidence`：单条 / 批量 / `--all` / `--dry-run` / `--json`。
-- 无参数时仍按「少于 100 条直接全量」的阈值。
-- 迁移完成后置 `db_meta.snapshot_backfill_done`，此后才允许观测与归档回收。
-- 现有 1 条记忆（`f0971547`）作为首批迁移对象。
+1. `mem repair snapshot --dry-run` → 报「1 条待快照」。
+2. `mem repair snapshot` → 写段、改锚点。
+3. 原共享段失去记忆引用，30 天后随观测一起回收。
 
-## 10. 测试要求
+无闸门、无停机窗口：迁移前后两种状态都是安全的。
 
-1. **单元**：快照组装、内容寻址去重、hash 校验失败、事务回滚、导出原文重建。
-2. **关键 e2e**：accept → 删除全部观测与归档 → `mem show` 仍能读到完整证据原文。
-3. **GC 边界**：30 天前后各一组，断言记忆快照不受影响。
-4. **pending 流转**：模型可用时当轮清零；模型不可用时 hook 出现提示且 pending 不丢。
-5. **迁移**：历史记忆无快照 → 迁移后关键 e2e 通过；未迁移时 GC 拒绝执行。
-6. **跨设备**：export 携带快照原文 → import 后证据链可读。
+## 10. 测试
 
-## 11. 风险与已知边界
+1. **单元**：N 条记录合成 1 段；合成源命名与 `UNIQUE` 约束；重复执行幂等（不新增段/源）。
+2. **关键 e2e**：accept → 快照 → 删除全部 `observations` 与非快照归档 → `mem show` 仍读到完整原文。
+3. **GC 边界**：30 天前后各一组；断言快照段一条不少、非记忆引用的段到期清零。
+4. **forget**：删记忆后快照段在下一轮 GC 被回收，`evidence_sources` 的合成源被清。
+5. **迁移**：dry-run 计数正确；执行后锚点改写、旧段失去引用。
 
-- **磁盘仍会增长**，只是从「无限增长」变为「记忆量 × 证据量」的线性增长，且只在记忆入库时发生。
-- 快照包与记忆一一绑定，`forget` 硬删除时需同步清理文件；否则留下无人引用的包。
-- `adjudicate` 默认必跑会增加每次维护的模型调用量；模型不可用时靠提示而非重试风暴处理。
+## 11. 备选：只钉不复制
+
+最小的做法是**一行代码都不新增**：只删 `obsRefGuard` 整条，以及 `archiveRefGuard` 里除 `memory_evidence` 之外的其余四条，靠第 2 条把被记忆引用的共享段永久钉住。
+
+不选它的理由：一段里只要有 1 条被引用，整段（约 24 KB）永久保留，且那些本该 30 天消失的其余记录被连带留活；记忆证据也继续依赖采集层目录的存续（未来的轮转/迁移会波及）。
+
+当前只有 1 条记忆、全库 25 MB，这个方案完全够用。**如果评审希望进一步压缩改动面，这是更省的落点**，第 4–6 节可以整体去掉。
+
+## 12. 风险与已知边界
+
+- **每记忆一段，不跨记忆去重**：同一条原文被 N 条记忆引用存 N 份。
+- **`mem stats` 口径**：合成源会计入 `evidence_sources`，统计需按 `memsnap:` 前缀排除，否则「未消费证据」虚高。
+- **D4 的直接后果**：30 天后未消费的 transcript（当前 5319 条）永久消失。这是「超龄即可回收」的代价，不是缺陷。建议实施前先跑一次 `mem maintain --stage=proposal` 观察 cursor 是否推进，确认稳态。
 - 30 天是产品常量，集中定义，避免 `mem gc` 与文档两处漂移。
 
-## 12. 验收标准
+## 13. 验收
 
-- 归档与观测全删后，任意记忆的证据原文仍可通过 `mem show` 读到。
-- 30 天到期后观测/归档归零，记忆快照一条不少。
-- pending 在模型可用时当轮清零；不可用时用户在对话框立即看到提示。
-- 迁移前后 `mem repair snapshot --dry-run` 从「有 1 条待修」变为「0 条待修」。
+- 删除全部 `observations` 与非快照归档后，任意记忆的原文仍可通过 `mem show` 读到。
+- 30 天到期后观测与非记忆归档归零，快照段一条不少；每轮 GC 的保留集校验通过。
+- `mem repair snapshot --dry-run` 从「1 条待快照」变为「0 条」。
 - 覆盖率门禁不降标。
