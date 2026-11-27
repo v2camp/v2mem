@@ -165,7 +165,7 @@ memory_evidence (archive_hash, raw_locator)
 
 不选它，赌的是两件以后的事：
 
-1. **批量化**。`writeArchiveBatch`（`archive.go:175`）已存在，一旦 capture 改成批量落段，一段可能含几百条，钉住一段就会把无关记录一起留活——那时才出现放大。
+1. **批量化已经写好，只差一个开关**。`Engine.CaptureBatch` 在 `cmd/mem/observe.go:501` 已接线，`MEM_EVIDENCE_BATCH=1` 即生效；批边界是**一次 Stop 的 transcript 增量**（均值 25.6 条 / p95 93 条），上限 200 条或 1 MiB（`observe.go:48`）。开关一转，段就从「1 条」变成「一批」，钉住一条要连带整批。
 2. **层的独立性**。钉住意味着记忆证据继续存放在采集层目录、由采集层 GC 管生命周期；未来做轮转、压缩或备份搬迁都会波及它。
 
 如果这两件都不打算做，直接选本方案，第 4–6 节整段去掉。
