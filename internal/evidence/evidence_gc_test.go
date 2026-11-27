@@ -1,19 +1,41 @@
 package evidence
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/v2camp/v2mem/internal/store"
 )
 
-// 证据归档准出：观测还在（或仍在引用/活跃范围内），段就必须留；
-// 观测没了、序号已发窗、也无引用，段与磁盘文件一起走。
-// 中间那一步（只有观测被回收）正是 mem gc --obs 之后、--evidence 之前的状态。
-// 夹具把序号推到已发窗：未发窗的活跃段受保护，不在本用例口径内。
-func TestGCEvidenceRemovesSegmentsNoObservationPointsAt(t *testing.T) {
+// pinArchiveToMemory 造一条记忆并写入 memory_evidence，把归档段钉进保留集。
+// 这是 archiveRefGuard 唯一认的引用（spec §5）。
+func pinArchiveToMemory(t *testing.T, e *Engine, db, archiveHash string) {
+	t.Helper()
+	mem, err := e.st.Add(store.AddInput{Content: "钉住归档 " + archiveHash, Project: "proj"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	c, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatalf("打开库: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.Exec(`INSERT INTO memory_evidence(
+		memory_id, evidence_id, event_uid, archive_hash, raw_locator, grade, seq, occurred_at_ns, created_at
+	) VALUES (?, '', '', ?, '', 'C', 0, 0, ?)`,
+		mem.ID, archiveHash, time.Now().Unix()); err != nil {
+		t.Fatalf("插入 memory_evidence: %v", err)
+	}
+}
+
+// 证据归档准出：只有 memory_evidence 钉住的段留下。观测、Bundle、活跃范围
+// 都不再构成引用（spec §5）——观测回收后，无记忆证据的段与磁盘文件一起走。
+func TestGCEvidenceRemovesSegmentsOnlyMemoryEvidencePins(t *testing.T) {
 	e, db := newTestEngine(t)
 	hashes := make([]string, 0, 3)
 	for _, uid := range []string{"u1", "u2", "u3"} {
@@ -26,10 +48,9 @@ func TestGCEvidenceRemovesSegmentsNoObservationPointsAt(t *testing.T) {
 	if n := archiveFileCount(t, e.ArchiveDir()); n != 3 {
 		t.Fatalf("初始归档文件 = %d，期望 3", n)
 	}
+	pinArchiveToMemory(t, e, db, hashes[2]) // u3 的段被记忆证据钉住
 
-	// 观测只留 1 条，另两条的归档成为孤儿；先推到已发窗——未发窗的观测受
-	// 引用保护（GCObservations 不会掏它），发窗后孤儿段也不再受活跃范围保护。
-	gcExecSQL(t, db, `UPDATE evidence_sources SET cursor_seq = last_seq`)
+	// 观测回收与归档去留无关，仍跑一步模拟真实顺序（--obs 后 --evidence）。
 	if _, err := e.st.GCObservations(0, 1); err != nil {
 		t.Fatalf("GCObservations: %v", err)
 	}
@@ -72,10 +93,13 @@ func TestGCEvidenceRemovesSegmentsNoObservationPointsAt(t *testing.T) {
 	if kept != 1 {
 		t.Fatalf("账本留存段 = %d，期望 1", kept)
 	}
+	if ok, err := e.st.ArchiveExists(hashes[2]); err != nil || !ok {
+		t.Fatalf("被记忆证据钉住的段必须留下: ok=%v err=%v", ok, err)
+	}
 }
 
-// 保护期：刚写入的段不参与回收。真实顺序是「先落归档文件，再写账」，
-// 中间那一瞬段还没有观测指向它，没有保护期就会误删正在提交的证据。
+// 保护期：刚写入的段不参与回收（观测是否指向它已不影响判断）。
+// 真实顺序是「先落归档文件，再写账」，没有保护期就会误删正在提交的证据。
 func TestGCEvidenceRespectsWriteWindow(t *testing.T) {
 	e, _ := newTestEngine(t)
 	for _, uid := range []string{"u1", "u2"} {

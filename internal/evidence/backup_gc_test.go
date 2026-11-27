@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// seedOrphans 造 n 段归档，再把观测与游标都推进到「已发窗且无观测」的库况：
-// 这 n 段全部成为待回收的孤儿。
+// seedOrphans 造 n 段归档，再把观测清掉：这 n 段没有任何 memory_evidence，
+// 全部成为待回收的孤儿。
 func seedOrphans(t *testing.T, e *Engine, db string, uids ...string) {
 	t.Helper()
 	for _, uid := range uids {
@@ -25,7 +25,6 @@ func seedOrphans(t *testing.T, e *Engine, db string, uids ...string) {
 			t.Fatalf("Capture(%s): %v", uid, err)
 		}
 	}
-	gcExecSQL(t, db, `UPDATE evidence_sources SET cursor_seq = last_seq`)
 	gcExecSQL(t, db, `DELETE FROM observations`)
 }
 
@@ -91,20 +90,23 @@ func fileSHA256(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// C1：2 段孤儿 + 1 段保留。孤儿段以「文件名 = 内容 sha256」落进备份目录，
-// 清单记全量；归档目录只剩保留段，账本只剩 1 行。
+// C1：2 段孤儿 + 1 段被记忆证据钉住。孤儿段以「文件名 = 内容 sha256」落进
+// 备份目录，清单记全量；归档目录只剩保留段，账本只剩 1 行。
 func TestGCEvidenceBackupMovesFilesAndManifest(t *testing.T) {
 	e, db := newTestEngine(t)
+	hashes := make([]string, 0, 3)
 	for _, uid := range []string{"u1", "u2", "u3"} {
-		if _, err := e.Capture(rawEvent(uid)); err != nil {
+		ref, err := e.Capture(rawEvent(uid))
+		if err != nil {
 			t.Fatalf("Capture(%s): %v", uid, err)
 		}
+		hashes = append(hashes, ref.ArchiveHash)
 	}
 	if n := archiveFileCount(t, e.ArchiveDir()); n != 3 {
 		t.Fatalf("初始归档文件 = %d，期望 3", n)
 	}
-	// 先推到已发窗，再只留一条观测：GCObservations 保最新一条，另两条的归档成为孤儿。
-	gcExecSQL(t, db, `UPDATE evidence_sources SET cursor_seq = last_seq`)
+	// 只有 memory_evidence 钉住的段留在保留集（spec §5）；另两段是孤儿。
+	pinArchiveToMemory(t, e, db, hashes[2])
 	if _, err := e.st.GCObservations(0, 1); err != nil {
 		t.Fatalf("GCObservations: %v", err)
 	}
