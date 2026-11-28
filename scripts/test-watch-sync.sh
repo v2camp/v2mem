@@ -55,6 +55,19 @@ r12_row="$(grep -E '^\| \*\*R12\*\*' "$DOC" | head -1)"
 printf '%s' "$r12_row" | grep -q '失败 >3' || fail "§3 R12 的 FAIL 线不是 失败 >3"
 grep -q 'A_DISTILL_FAIL" -gt 3' "$SCRIPT" || fail "脚本 R12 的 FAIL 线不是 >3"
 grep -q 'A_DISTILL" -eq 0' "$SCRIPT"     || fail "脚本 R12 缺断链判级分支"
+# ④b R12 审计信号盲区（2026-11-28）：生产写侧 maintain --stage=proposal 只写库内
+# distill_runs、不产 audit event=distill。两侧都要写明「库内 run 只读对账、只入详情不改判级」，
+# 且 detail 不许再只说「核对总闸/确认是否有意关闭」——那会把 noop 误诊为断链。
+printf '%s' "$r12_row" | grep -q 'distill_runs' \
+  || fail "§3 R12 未写明库内 distill_runs 只读对账"
+grep -q 'FROM distill_runs WHERE started_at' "$SCRIPT" \
+  || fail "脚本 R12 未做库内 distill_runs 只读对账"
+grep -q '审计侧 0 条 distill 不等于链路停摆' "$SCRIPT" \
+  || fail "脚本 R12 缺审计盲区纠偏文案"
+grep -q 'R12_RUNS}（ok ' "$SCRIPT" \
+  || fail "脚本 R12 detail 未展示库内 run 计数"
+grep -q '确认是否是有意关闭' "$SCRIPT" \
+  && fail "脚本 R12 detail 仍把审计侧 0 直接归因为「总闸有意关闭」（noop 误诊）"
 
 # ⑤ R13 注入体量：文档两档字面量与脚本分级必须同步，无样本分支不许被删。
 # 这条判据守的是「查到了但送不进去」——R2 命中率看不出宿主把 stdout 换成占位。

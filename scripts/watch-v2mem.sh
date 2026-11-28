@@ -231,6 +231,25 @@ A_DISTILL=${A_DISTILL:-0}; A_DISTILL_RULES=${A_DISTILL_RULES:-0}
 A_DISTILL_FAIL=${A_DISTILL_FAIL:-0}; A_DISTILL_EMPTY=${A_DISTILL_EMPTY:-0}
 A_DECIDE_A=${A_DECIDE_A:-0}; A_DECIDE_R=${A_DECIDE_R:-0}
 
+# R12 库侧对账（只读）：当前自动写侧入口是 SessionStart 拉起的
+# `mem maintain --stage=proposal --max-bundles 20`（cmd/mem/distill_hook.go），
+# 它写 distill_runs 但不产 audit 的 event=distill —— 审计侧为 0 不等于链路停摆。
+# 这里只补诊断信号，判级三档与阈值不变（断链仍按审计侧 A_DISTILL 判）。
+R12_RUNS=0; R12_RUN_OK=0; R12_RUN_NOOP=0; R12_RUN_FAIL=0
+if command -v sqlite3 >/dev/null 2>&1 && [ -f "$V2MEM_DIR/mem.db" ]; then
+  R12_STAT=$(sqlite3 -tabs "file:$V2MEM_DIR/mem.db?mode=ro" \
+    "SELECT count(*),
+            coalesce(sum(CASE WHEN status='ok' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN status='noop' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN status IN ('fail','invalid','partial','quarantined') THEN 1 ELSE 0 END),0)
+     FROM distill_runs WHERE started_at >= $CUTOFF;" 2>/dev/null)
+  if [ -n "${R12_STAT:-}" ]; then
+    IFS=$'\t' read -r R12_RUNS R12_RUN_OK R12_RUN_NOOP R12_RUN_FAIL <<< "$R12_STAT"
+  fi
+fi
+R12_RUNS=${R12_RUNS:-0}; R12_RUN_OK=${R12_RUN_OK:-0}
+R12_RUN_NOOP=${R12_RUN_NOOP:-0}; R12_RUN_FAIL=${R12_RUN_FAIL:-0}
+
 # R13 注入体量单独采集：同样用 TSV 后 read 拆列，不往上面的 eval 插值里再嵌字面量。
 # 三列 = 最大值 / 带字段的样本数 / 读侧记录总数（不论有没有字段）。
 # 字段缺失（升级前的旧记录）用 (.inject_bytes // null) != null 判定，不能当 0：
@@ -620,14 +639,14 @@ fi
 # 单轨后自动蒸馏都写 source=proposal，规则由链尾 executor 完成（provider=rules）；
 # 拆 rules / 其他是为了在「规则兜底是否真的在跑」与「是否误接 LLM」之间一眼分开。
 A_DISTILL_OTHER=$(( A_DISTILL - A_DISTILL_RULES ))
-D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R}"
+D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R} / 库内 run ${R12_RUNS}（ok ${R12_RUN_OK} noop ${R12_RUN_NOOP} fail ${R12_RUN_FAIL}）"
 if [ -n "$ACT_VERDICT" ]; then D12="${D12}；结论: ${ACT_VERDICT}"; fi
 if [ "$A_OBS" -eq 0 ]; then
   add R12 INFO "无观测样本" "窗口内无 obs-append，无法评估写侧决策链路（无样本，非冷启动降级）；${D12}"
 elif [ "$A_DISTILL_FAIL" -gt 3 ]; then
   add R12 FAIL "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；按 §5 R12 查 distill_runs 的 error 与 attempt，不要重跑 distill 掩盖"
 elif [ "$A_DISTILL" -eq 0 ]; then
-  add R12 WARN "自动蒸馏未推进" "${D12}；有观测但窗口内 0 条 distill；按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸），确认是否是有意关闭"
+  add R12 WARN "自动蒸馏未推进" "${D12}；审计侧 0 条 distill 不等于链路停摆——生产写侧 maintain --stage=proposal 只写库内 distill_runs、不产 audit distill；先看上方 run 计数：run>0 属审计信号盲区（noop 只说明无可提案证据），run=0 才按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸）与 startDistillProc 拉起失败"
 elif [ "$A_DISTILL_FAIL" -ge 1 ]; then
   add R12 WARN "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；查 distill_runs 的 error 与 evidence_bundles 是否 backlog"
 else

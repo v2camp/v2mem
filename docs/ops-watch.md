@@ -90,7 +90,7 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
 | **R9** | 候选内容质量 | `review ls --state all --json` 的 pending 项 `content` 中载荷残留条数，两种形态都算：transcript 原始 JSON（`{"id"…}`/`{"type"…}`）与工具载荷文本（`Grep {`/`Shell {` 等工具名 + 对象字面量开头） | 0 | 1–3 | >3 |
 | **R10** | 写侧延迟 | 窗口内 `stop` 的 `ms` 均值（无样本记 `INFO`） | <1000ms | 1000–3000ms | >3000ms |
 | **R11** | WAL 高水位 | `mem.db-wal` 字节数 / 4096（无 -wal 记 0）；量的是**文件高水位**，不是积压量 | ≤1000 帧 | 1001–2000 | >2000 |
-| **R12** | 写侧自动决策链路 | 窗口内 `obs-append` → `event=distill`（按 `provider` 分流 rules / 其他）→ 失败状态数 → `accept` / `reject` 计数；只读 `audit.jsonl` + `mem eval activity --json` | 有蒸馏且失败 0 | 断链或失败 1–3 | 失败 >3 |
+| **R12** | 写侧自动决策链路 | 窗口内 `obs-append` → `event=distill`（按 `provider` 分流 rules / 其他）→ 失败状态数 → `accept` / `reject` 计数；只读 `audit.jsonl` + `mem eval activity --json`，并只读对账库内 `distill_runs`（生产写侧 `maintain --stage=proposal` 只写 run、不产 audit distill，审计侧 0 不等于断链，run 计数仅入详情不改判级） | 有蒸馏且失败 0 | 断链或失败 1–3 | 失败 >3 |
 | **R13** | 注入体量 | 窗口内读侧（`session-start` / `prompt-submit` / `pre-compact`）审计记录 `inject_bytes` 的**最大值**（无样本记 `INFO`） | ≤3600 | 3601–8000 | >8000 |
 | **R14** | 归档体量 | `~/.v2mem/evidence` 下文件数与总字节（`find` / `du`，只读）；detail 附 `mem stats --json` 的 `size_bytes` 作对照 | ≤512MiB | >512MiB | —（不设 FAIL，见依据） |
 | **R15** | 候选 TTL | `mem review ls --state all --json` 的 pending 项 `created_at` 超过 **14 天**的条数；**只报不处置**：超期报 WARN 并给手工命令与复核提示，状态迁移/删除归维护入口或人工（终态物理删除走 `mem gc --retention`，S13） | 0 条超期 | 有超期（只报不处置） | — |
