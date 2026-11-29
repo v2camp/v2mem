@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,6 +49,38 @@ func DefaultPath() string {
 		return "mem.db"
 	}
 	return filepath.Join(home, ".v2mem", "mem.db")
+}
+
+// OpenReadOnly 以 `mode=ro` 打开既有库，供只读子命令使用（如 `mem eval distill`）。
+//
+// 不能用 Open：它会 MkdirAll、建表、跑迁移、写 db_meta 写者戳——库不存在时还会
+// 创建一个空库。巡检每 12h 跑一次，用 Open 等于把「只读巡检」变成周期性写者，
+// 而库不存在时静默建空库再判「断链」比直接报错更难诊断。
+//
+// 只可用于纯 SELECT 的方法（SummarizeDistillRuns 等）；在这个 Store 上写会拿到
+// SQLITE_READONLY，属于误用而非运行时状况。语义与 backup.go 的 VerifyBackup 一致。
+func OpenReadOnly(path string) (*Store, error) {
+	if path == "" {
+		path = DefaultPath()
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("只读打开失败（库不存在或无权限）: %w", err)
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	q := u.Query()
+	q.Set("mode", "ro")
+	u.RawQuery = q.Encode()
+
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("只读打开失败: %w", err)
+	}
+	// busy_timeout 是连接本地设置，不写库；并发写者持锁时让 SELECT 等一下而不是立刻报错。
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("设置 busy_timeout 失败: %w", err)
+	}
+	return &Store{db: db, path: path}, nil
 }
 
 // Open 打开（必要时创建）记忆库并建表。

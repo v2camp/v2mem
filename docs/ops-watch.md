@@ -90,7 +90,7 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
 | **R9** | 候选内容质量 | `review ls --state all --json` 的 pending 项 `content` 中载荷残留条数，两种形态都算：transcript 原始 JSON（`{"id"…}`/`{"type"…}`）与工具载荷文本（`Grep {`/`Shell {` 等工具名 + 对象字面量开头） | 0 | 1–3 | >3 |
 | **R10** | 写侧延迟 | 窗口内 `stop` 的 `ms` 均值（无样本记 `INFO`） | <1000ms | 1000–3000ms | >3000ms |
 | **R11** | WAL 高水位 | `mem.db-wal` 字节数 / 4096（无 -wal 记 0）；量的是**文件高水位**，不是积压量 | ≤1000 帧 | 1001–2000 | >2000 |
-| **R12** | 写侧自动决策链路 | 窗口内 `obs-append` → `event=distill`（按 `provider` 分流 rules / 其他）→ 失败状态数 → `accept` / `reject` 计数；只读 `audit.jsonl` + `mem eval activity --json` | 有蒸馏且失败 0 | 断链或失败 1–3 | 失败 >3 |
+| **R12** | 写侧自动决策链路 | 窗口内 `obs-append` → **`distill_runs`（权威源）** 的运行账：`mem eval distill --since <窗口> --json` 的 `total` / `fail+backlog` / `rules` → `accept` / `reject` 计数。`audit.jsonl` 的 `event=distill` 只是派生投影（自动 `maintain` 不写），仅子命令不可用时降级；`mem eval activity --json` 只补诊断 | 有蒸馏且失败 0 | 断链或失败 1–3 | 失败 >3 |
 | **R13** | 注入体量 | 窗口内读侧（`session-start` / `prompt-submit` / `pre-compact`）审计记录 `inject_bytes` 的**最大值**（无样本记 `INFO`） | ≤3600 | 3601–8000 | >8000 |
 | **R14** | 归档体量 | `~/.v2mem/evidence` 下文件数与总字节（`find` / `du`，只读）；detail 附 `mem stats --json` 的 `size_bytes` 作对照 | ≤512MiB | >512MiB | —（不设 FAIL，见依据） |
 | **R15** | 候选 TTL | `mem review ls --state all --json` 的 pending 项 `created_at` 超过 **14 天**的条数；**只报不处置**：超期报 WARN 并给手工命令与复核提示，状态迁移/删除归维护入口或人工（终态物理删除走 `mem gc --retention`，S13） | 0 条超期 | 有超期（只报不处置） | — |
@@ -217,23 +217,26 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
   **不用于推断写侧延迟**——11-08 黑盒实测中 hook 进程退出后 WAL 帧恒为 0，
   而 Stop 耗时仍随 transcript 行数线性上升，两者无因果关系（见
   [`design-write-batch.md`](./design-write-batch.md) §0）。R10 与 R11 各自独立判级。
-- **R12 的 0 / 3 与断链口径（2026-11-09 新增）**：这里的「自动决策」指 hook 驱动的
+- **R12 的 0 / 3 与断链口径（2026-11-09 新增；2026-11-29 定权威源）**：这里的「自动决策」指 hook 驱动的
   `observations → distill_runs → candidates` 链，**不含** `accept` / `reject` —— 后者是显式裁决，
   积压由 R8 判级、动作在 §5 R8。R12 只回答「自动段有没有推进」：
+  - **唯一权威源是 `distill_runs`**：`mem eval distill --since <窗口> --json` 输出窗口内运行账。
+    `audit.jsonl` 的 `event=distill` 只是派生投影——自动 `maintain --stage=proposal` 路径
+    不写审计（2026-11-29 实证：库内 41 条 `noop`、审计 0 条），拿它判「有没有推进」会误报。
+    子命令不可用（旧二进制）时才降级回审计口径，并在 detail 标明 `源 distill_runs` / `源 audit`。
   - `obs-append = 0` → `INFO`。这是**无样本**，与 R3 / R10 同类，不是 §4 的冷启动降级。
-  - `event=distill = 0` 而有观测 → `WARN`（断链）。成因按 §5 R12 的唯一总闸
+  - 窗口内 `distill_runs` 总量 = 0 而有观测 → `WARN`（断链）。成因按 §5 R12 的唯一总闸
     `MEM_NO_AUTOMATION`（S12 已退役 `MEM_DISTILL_SPAWN` / `MEM_NO_DISTILL` 散闸，
     自动写侧唯一常规路径是 SessionStart 的 proposal spawn）与 `startDistillProc` 失败
-    （只打 stderr、不写审计，故库里看不出来）逐项排查。
+    （只打 stderr；事实账里仍能看出「没跑」，是审计看不出来）逐项排查。
     **不判 `FAIL`**：`MEM_NO_AUTOMATION=1` 完全停掉自动化是合法配置，判 FAIL 会制造恒久误报。
   - 失败状态沿用 R7 / R9 的「单窗口可人工处理余量」分档 `0 / 1–3 / >3`。失败集合取
-    `failed=true` 或 `mode ∈ {fail, partial, invalid, backlog}`：Proposal 会写 `noop` /
-    `invalid` / `backlog`，而 `audit.Summarize` 只认 `mode=ok` / `mode=fail`，
-    `mem eval activity` 的 `distill_fail` 因此有盲区，R12 直接读审计补齐。
+    `status ∈ {fail, partial, invalid, backlog}`（权威源）；审计降级时取
+    `failed=true` 或 `mode ∈ {fail, partial, invalid, backlog}`。
     `empty` / `noop` / `ok` 是合法结果，不计失败。
     `quarantined` 是人工出口，不计失败率；用 `mem distill --quarantined` 查看、`--requeue` 回捞。
-  - `provider=rules` 为 0 **不判级**：单轨后规则由 proposal 链尾 executor 兜底，
-    远端 executor 成功时 provider 本来就不是 rules。detail 展示 rules / 其他分流，
+  - `executor=rules` 为 0 **不判级**：单轨后规则由 proposal 链尾 executor 兜底，
+    远端 executor 成功时 executor 本来就不是 rules。detail 展示 rules / 其他分流，
     用于确认规则兜底在跑、以及有没有误接 LLM，不作为判级依据。
   - 裁决活性（`accept` / `reject` 计数）与 `mem eval activity --json` 的 `verdict`
     （含「有观测无采纳」）只作 detail，不判级：零裁决已由 R8 的积压判级承接，避免重复告警。
@@ -242,13 +245,17 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
     detail 末尾追加分布（如 `model-auto N / human N / review_action N`）；`model-auto=0` 可能是自动化默认关闭
     而非故障，与上面「不判 FAIL」同源。字段缺失（旧二进制）只写「旧二进制无 by_actor」，
     **不改变 R12 级别、不新增阈值**。
-  - **采集只读**：`audit.jsonl` + `mem eval activity --json`（`cmdEvalActivity` 不开库），
-    不执行 `mem distill` / `accept` / `reject` / `gc`。`distill_runs` 的 `status` / `error` /
-    `attempt` 与 `evidence_bundles` 积压留作 §5 的深挖命令，不进脚本采集，避免引入 sqlite 依赖。
+  - **采集只读**：`mem eval distill --since <窗口> --json`（以 `mode=ro` 打开库、只 SELECT
+    `distill_runs`，不建表、不迁移、不写写者戳）+ `audit.jsonl`（降级与裁决计数）+
+    `mem eval activity --json`（`cmdEvalActivity` 不开库）。
+    不执行 `mem distill` / `accept` / `reject` / `gc`；脚本不直接调 sqlite3——
+    库内查询收敛到只读子命令，巡检仍只吃 JSON。`distill_runs` 的 `status` / `error` /
+    `attempt` 与 `evidence_bundles` 积压仍留作 §5 的深挖命令。
   - **`distill_runs` 有保留期（2026-11-23 起）**：`mem gc --audit`（默认 720h）会删超期运行账，
     但**每个会话必留最新一条 `ok`/`empty`**——那是 `SessionsNeedingDistill` 的游标，删了会话会被
     无限重蒸。所以 §5 R12 的 `SELECT ... FROM distill_runs ORDER BY started_at DESC LIMIT 20`
     查的是「近期运行」，不是全史；追查 30 天以上的断链只剩 `audit.jsonl`（轮转 3 份）。
+    降级路径因此不是可选项，而是长期兜底。
     `read_traces` 同样有保留期，且**只删「所属会话已无新观测」的轨迹**——它是
     `SessionInjectedRuleIDs` 的注入去重依据（按 session 无时间窗读）。
 - **R13 的 3600 / 8000 字节（2026-11-10 新增）**：单位是**字节**不是 rune。宿主按 stdout 的字节
@@ -385,7 +392,7 @@ B 工程刚起步」不会被混算成一个 FAIL。
 | R9 载荷残留 | 蒸馏输入未按准入过滤 | 先修 `internal/proposal` 的 `Eligible` 判据（`distillOne` 旧轨已随 S12 退役，输入过滤全在 proposal 链路），再逐条 `mem reject` 清存量；只清不修会在下个窗口复现 |
 | R10 写侧延迟越线 | 单次 `Stop` 补写 transcript 过多，每条证据各做一次归档 fsync | 先看窗口内 `stop` 条数与 transcript 增量；实测瓶颈是 `writeArchive` 的逐条 fsync（占 88%），DB 事务仅占 12%，故**批量事务不是治本手段**。治本方案见 [`design-write-batch.md`](./design-write-batch.md)（批量归档，P2 已实现）：在启动宿主的环境导出 `MEM_EVIDENCE_BATCH=1` 灰度开启，默认关；实测 N=93 由 925ms 降到 58ms。**2026-11-19 复核：批量开启后生产仍约 15ms/行（748 行 9 秒），设计验收的 0.6ms/行只在小样本上成立**，故 Stop 侧另有 8s 时间预算（`transcriptStopBudget`）：超预算停在块边界、游标只推进到该处、下一次 Stop 续传，这是 20s 硬超时下的兜底，开关只算优化。`PRAGMA wal_checkpoint(TRUNCATE)` 只回收 WAL、与延迟无因果；**不要**删除归档或观测行来降耗时。注意 `Stop` hook `timeout=20s`，接近上限会阻断宿主会话 |
 | R11 WAL 高水位越线 | 文件不缩是常态（passive checkpoint 不收缩 `-wal`），先判是否真有滞留 | 先取三元组：`sqlite3 ~/.v2mem/mem.db "PRAGMA wal_checkpoint(PASSIVE);"`（或 `PRAGMA wal_checkpoint;`）并记下 `(busy, log, checkpointed)`——`log == checkpointed` 即无滞留，帧数只是历史高水位，**不必**清。确有滞留（`busy=1` 说明有长读事务）再查各 harness 的 `mem mcp` 长连，确认后 `PRAGMA wal_checkpoint(TRUNCATE);` 回收文件。**不要**手工删除 `mem.db-wal`——里面有尚未落盘的已提交事务；也**不要**把 R11 的帧数当作 R3 延迟的证据 |
-| R12 写侧决策断链 / 失败 | 自动蒸馏没推进，或蒸馏落了失败状态 | **只读诊断，不要重跑 `mem distill` 掩盖问题**。断链（`obs-append` 有量但 `event=distill=0`）：核对 `MEM_NO_AUTOMATION` 总闸是否被导出（S12 后它是唯一自动化开关，SessionStart 的 proposal spawn 是唯一常规写侧路径），查宿主 stderr 有无 `startDistillProc` 失败；再跑 `sqlite3 -readonly ~/.v2mem/mem.db "SELECT status,error,attempt,started_at FROM distill_runs ORDER BY started_at DESC LIMIT 20;"` 看是否真的没落 run。失败态：查 `distill_runs` 的 `error` / `attempt` 与 `evidence_bundles` 是否 `backlog` / `quarantined` 挡住后续窗口。detail 里 `rules=0` 但其他 provider 有量属正常（远端成功），不要据此回滚；detail 里零裁决 → 按 §5 R8 在对应工程会话就近裁决。quarantined 是人工出口，不计失败率；用 mem distill --quarantined 查看、--requeue 回捞 |
+| R12 写侧决策断链 / 失败 | 自动蒸馏没推进，或蒸馏落了失败状态 | **只读诊断，不要重跑 `mem distill` 掩盖问题**。断链（`obs-append` 有量但 `distill_runs` 窗口内为 0，见 `mem eval distill --json`）：核对 `MEM_NO_AUTOMATION` 总闸是否被导出（S12 后它是唯一自动化开关，SessionStart 的 proposal spawn 是唯一常规写侧路径），查宿主 stderr 有无 `startDistillProc` 失败；再跑 `sqlite3 -readonly ~/.v2mem/mem.db "SELECT status,error,attempt,started_at FROM distill_runs ORDER BY started_at DESC LIMIT 20;"` 看是否真的没落 run。失败态：查 `distill_runs` 的 `error` / `attempt` 与 `evidence_bundles` 是否 `backlog` / `quarantined` 挡住后续窗口。`audit.jsonl` 里没有 `event=distill` 不等于断链——自动 `maintain --stage=proposal` 路径本来就不写审计。detail 里 `rules=0` 但其他 provider 有量属正常（远端成功），不要据此回滚；detail 里零裁决 → 按 §5 R8 在对应工程会话就近裁决。quarantined 是人工出口，不计失败率；用 mem distill --quarantined 查看、--requeue 回捞 |
 | R13 注入体量越线 | 预算被调高，或 `session-start` 类码表膨胀 | 先查是否有人把 `MEM_PRECOMPACT_BUDGET` 或其他预算变量调高（`pre-compact` 单独读这个环境变量，见 `cmd/mem/hook.go:156-161` 的 `positiveEnvInt` 分支）；再查 `session-start` 的类码表是否膨胀——它恒定注入、不随库增长，是体积主项。确认是有意为之就调阈值并留记录，**不要**靠删记忆来降体积 |
 | R14 归档体量越线 | 归档增长快于观测保留策略 | 先分因：① **量增长**（文件数与字节同步涨）→ 按下面两步回收，再裁决保留策略；② **单条体积异常**（字节涨、文件数不涨）→ 查 `observeRawMaxRunes`（`cmd/mem/observe.go:34`，32000 rune 上限）是否被抬高，或单条 transcript 本身变大。**回收只有一条路**：先 `mem gc --obs`（删观测行）再 `mem gc --evidence`（删已无观测引用的段与磁盘文件），两条合跑即同一轮生效；`--evidence` 有 1h 写入保护期。单跑 `--evidence` 在观测未回收时释放 0 字节——**不要**据此认为功能失效。**不要**直接删 `~/.v2mem/evidence`：里面是 `memory_evidence` 的溯源目标，删了记忆的证据链就指向空处。确认接受现状就上调阈值并在提交信息里写明原因 |
 | R15 候选超期 | TTL 从未被执行 | 巡检**只报不处置**。先复核 90 天前的已采纳行：`sqlite3 -readonly ~/.v2mem/mem.db "SELECT id,created_at,project,substr(content,1,60) FROM candidates WHERE status='accepted' AND created_at < strftime('%s','now','-90 days');"`——`gc --candidates` 会连带删除它们、不可逆；确认后再手工执行 `mem gc --candidates -db ~/.v2mem/mem.db`（pending → expired，行仍在库）。终态**物理删除**是另一条路：`mem gc --retention`（S13，默认关；rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账 / 超龄 plans，删前自动备份）。**不要**为了消掉 WARN 去删 `candidates` 行——`expired` 是可查状态，删了不可逆 |
@@ -403,8 +410,10 @@ B 工程刚起步」不会被混算成一个 FAIL。
 - 脚本**全程只读**：不写库、不改配置、不执行任何写子命令（`gc` / `maintain` / `accept` /
   `reject` / `consolidate` / `import` / `ingest`）。唯一写入是上述快照 `watch-state.json`。
   `--quiet` 只输出非 PASS 项，`--json` 供机器消费。
-  R12 额外调用的 `mem eval activity --json` 只读 `audit.jsonl`（`cmdEvalActivity` 不打开数据库），
-  不写审计、不写库；该命令不可用时 R12 仍按审计独立判级。
+  R12 调用的 `mem eval distill --json` 以 `mode=ro` 打开库、只 SELECT `distill_runs`
+  （库不存在时报错而不建库，脚本据此走降级）；`mem eval activity --json`
+  只读 `audit.jsonl`（`cmdEvalActivity` 不打开数据库）。两者都不写审计、不写库；
+  DB 子命令不可用时 R12 降级到审计独立判级。
 - R15 超期只报 `WARN` 并给手工命令：状态迁移与物理删除归 `mem maintain` 或人工，
   巡检不替人做不可逆决策；只读是默认且唯一的行为，没有需要关掉的写路径。
 - R16 同样只报：detail 里的 `mem maintain --catch-up` 是给人执行的命令，巡检不调用它；
