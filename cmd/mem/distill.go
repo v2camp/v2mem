@@ -393,6 +393,7 @@ func writeProposalAudit(auditFile string, o *proposal.Outcome) {
 	}
 	_ = audit.Append(auditPath(auditFile), audit.Record{
 		TS: time.Now().Unix(), Event: "distill", SessionID: o.SessionID,
+		BundleID: o.BundleID,
 		Provider: o.Executor, Mode: o.Status, Count: o.Inserted,
 		Failed: o.Invalid, Source: "proposal",
 		Empty: o.Status == proposal.StatusNoop,

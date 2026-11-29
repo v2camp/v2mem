@@ -16,8 +16,10 @@
 # R3 只统计读侧 hook（prompt-submit / session-start）的 ms；写侧 stop / obs-append
 # 共用同一个 Stop 计时器，计入会污染「检索延迟」，详见 docs/ops-watch.md §3。
 # R10 给这部分写侧耗时独立判级（只取 stop，避免与 obs-append 双计）；R11 只读
-# mem.db-wal 的文件大小，绝不修改或删除 -wal。R12 诊断写侧自动决策链路，只读
-# audit.jsonl 与 mem eval activity --json，不调用 distill/accept/reject/gc。
+# mem.db-wal 的文件大小，绝不修改或删除 -wal。R12 诊断写侧自动决策链路：权威源是
+# distill_runs（mem eval distill --json，只 SELECT）；audit.jsonl 的 event=distill
+# 只是派生投影（自动 maintain 路径不写），仅在子命令不可用时降级。
+# 不调用 distill/accept/reject/gc。
 # R13 取读侧审计 inject_bytes 的最大值（**字节**，不是 rune）：宿主对 hook stdout
 # 有硬上限，越线会整块换占位且仍报成功，R2 的命中率看不出来。
 # R14 只量 evidence 归档目录的落盘量（文件数 + 字节），不折算成观测条数：gc 之后
@@ -269,6 +271,21 @@ if printf '%s' "$ACT_JSON" | jq -e 'type == "object"' >/dev/null 2>&1; then
   ACT_VERDICT=$(printf '%s' "$ACT_JSON" | jq -r '(.verdict // "") | gsub("[\"|]"; "/") | .[0:48]' 2>/dev/null)
 fi
 ACT_VERDICT=${ACT_VERDICT:-}
+
+# R12 权威源：窗口内的 distill_runs。audit.jsonl 的 event=distill 只是派生投影——
+# 自动 maintain --stage=proposal 路径不写审计（2026-11-29 实证：库内 41 条 noop、
+# 审计 0 条），拿它判「有没有推进」会误报。子命令不可用（旧二进制）才降级回审计；
+# 阈值与判级一律不变，降级状态写进 detail，避免「读的是哪个源」再次不可见。
+A_DISTILL_SOURCE="audit"
+DISTILL_JSON=$( "$MEM_BIN" eval distill --since "$SINCE" --json 2>/dev/null )
+if printf '%s' "$DISTILL_JSON" | jq -e '.summary.total | type == "number"' >/dev/null 2>&1; then
+  A_DISTILL=$(printf '%s' "$DISTILL_JSON" | jq -r '.summary.total')
+  # 失败口径与审计一致：fail/partial/invalid + backlog；quarantined 是人工出口，不计失败率。
+  A_DISTILL_FAIL=$(printf '%s' "$DISTILL_JSON" | jq -r '(.summary.fail // 0) + (.summary.backlog // 0)')
+  A_DISTILL_RULES=$(printf '%s' "$DISTILL_JSON" | jq -r '.summary.rules // 0')
+  A_DISTILL_EMPTY=$(printf '%s' "$DISTILL_JSON" | jq -r '.summary.empty // 0')
+  A_DISTILL_SOURCE="distill_runs"
+fi
 
 # R1 钩子是否被真实触发
 if [ "$A_EVENTS" -ge 1 ]; then
@@ -624,7 +641,7 @@ fi
 # 单轨后自动蒸馏都写 source=proposal，规则由链尾 executor 完成（provider=rules）；
 # 拆 rules / 其他是为了在「规则兜底是否真的在跑」与「是否误接 LLM」之间一眼分开。
 A_DISTILL_OTHER=$(( A_DISTILL - A_DISTILL_RULES ))
-D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R}"
+D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（源 ${A_DISTILL_SOURCE} · rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R}"
 if [ -n "$ACT_VERDICT" ]; then D12="${D12}；结论: ${ACT_VERDICT}"; fi
 # 自动化率只作观察：by_actor 是 stats --json 的顶层对象（actor → 数量）。
 # 字段缺失（旧二进制）只写一行说明，不改变 R12 级别、不新增阈值。
@@ -642,7 +659,7 @@ if [ "$A_OBS" -eq 0 ]; then
 elif [ "$A_DISTILL_FAIL" -gt 3 ]; then
   add R12 FAIL "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；按 §5 R12 查 distill_runs 的 error 与 attempt，不要重跑 distill 掩盖"
 elif [ "$A_DISTILL" -eq 0 ]; then
-  add R12 WARN "自动蒸馏未推进" "${D12}；有观测但窗口内 0 条 distill；按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸），确认是否是有意关闭"
+  add R12 WARN "自动蒸馏未推进" "${D12}；有观测但窗口内 0 条蒸馏运行账（源 ${A_DISTILL_SOURCE}）；按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸），确认是否是有意关闭"
 elif [ "$A_DISTILL_FAIL" -ge 1 ]; then
   add R12 WARN "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；查 distill_runs 的 error 与 evidence_bundles 是否 backlog"
 else
