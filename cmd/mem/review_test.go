@@ -112,7 +112,7 @@ func TestReviewLsTextShowsFourStatesAndCounts(t *testing.T) {
 	}
 	for _, want := range []string{
 		"复核队列", "pending", "summary", "quarantined", "failed",
-		"pending 待判定：1", "summary 未审核摘要：1", "quarantined 隔离：1", "failed 失败：1",
+		"pending 待判定（含模型不确定）：1", "summary 未审核摘要：1", "quarantined 隔离：1", "failed 失败：1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("文本输出应含 %q，got:\n%s", want, out)
@@ -129,6 +129,26 @@ func TestReviewLsTextShowsFourStatesAndCounts(t *testing.T) {
 	for _, want := range []string{"model-auto", "auto_commit"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary 段应显示最新裁决 %q，got:\n%s", want, out)
+		}
+	}
+}
+
+// pending 段现在也承接 judge 判成 unsure 的候选，文本里要能看出「模型不确定」。
+func TestReviewLsShowsUnsureVerdict(t *testing.T) {
+	st := newJudgeStore(t)
+	cand := seedCandidate(t, st, "fact", "模型不确定、等待重判的候选")
+	if err := st.MarkJudgeVerdict(cand.ID, "unsure", "m@v1", "证据不足"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+	out, err := captureStdout(t, func() error {
+		return cmdReview([]string{"ls", "--state", "pending", "--db", st.Path()})
+	})
+	if err != nil {
+		t.Fatalf("cmdReview ls: %v\n%s", err, out)
+	}
+	for _, want := range []string{"pending 待判定（含模型不确定）：1", "初判 unsure"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("输出应含 %q，got:\n%s", want, out)
 		}
 	}
 }
@@ -184,7 +204,7 @@ func TestReviewLsEmptyDBIsStable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("空库: %v", err)
 	}
-	for _, want := range []string{"pending 待判定：0", "summary 未审核摘要：0", "quarantined 隔离：0", "failed 失败：0"} {
+	for _, want := range []string{"pending 待判定（含模型不确定）：0", "summary 未审核摘要：0", "quarantined 隔离：0", "failed 失败：0"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("空库输出应含 %q，got:\n%s", want, out)
 		}

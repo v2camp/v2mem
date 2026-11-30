@@ -1,6 +1,6 @@
 # 批量归档：写侧延迟治本方案（方案 B）
 
-> **状态**：P0 / P1 / P2 已实现。P2 由 `MEM_EVIDENCE_BATCH=1` 灰度开启，**默认关**（关闭时逐字走原逐条路径）；P3 转正需连续 2 个 12h 窗口观察，尚未执行。
+> **状态**：P0 / P1 / P2 已实现；P3 **已转正（2026-11-27，默认开启）**。`MEM_EVIDENCE_BATCH=0` 仅作回滚开关，未设置与 `=1` 都走批量路径；两条路径写入的归档/账目语义一致。
 > 价值判断以 [`VALUE.md`](./VALUE.md) 为准；判据以 [`ops-watch.md`](./ops-watch.md) §3 为准。本文只定义「怎么做」，不重定价值与阈值。
 > 起因见 2026-11-08 巡检：R10 写侧延迟从健康期 3–20ms 劣化到 p95 2847ms，而现行判据此前不对写侧判级。
 
@@ -49,7 +49,7 @@
 
 新增 `ReadArchiveRecord(locator string) (segmentRecord, error)`：拆出 `#seq`，逐行扫描 gzip 流，按 `rec.Seq == seq` 返回；无后缀时兼容返回首行（保持既有单条归档可读）；seq 不存在返回明确错误。这是补上 §4.1 声称的事实溯源能力，也是批量归档的必要配套。
 
-单条 `writeArchive` 与批量共用 `writeArchiveRecords`，单条压缩字节逐字节不变（存量 `archive_hash` 不受影响）。P2 起由 `Engine.CaptureBatch` 在灰度开启时调用。
+单条 `writeArchive` 与批量共用 `writeArchiveRecords`，单条压缩字节逐字节不变（存量 `archive_hash` 不受影响）。P2 起由 `Engine.CaptureBatch` 调用；P3 转正后为默认路径。
 
 ### 3.2 账本层（P2 已实现）
 
@@ -76,15 +76,12 @@
 |:---|:---|:---|
 | P0 | 契约核查（见 §1） | 已完成 |
 | P1 | `writeArchiveBatch` + `ReadArchiveRecord` + 单测 | 已完成 |
-| P2 | `CaptureEvidenceBatch` + `Engine.CaptureBatch` + `writeSpoolBatch` + hook transcript 接入；`MEM_EVIDENCE_BATCH` 灰度开关默认关 | **已完成** |
-| P3 | 开启开关 → 连续 2 个 12h 窗口观察 → 转正默认开、清理单条旧路径 | 待做（需真实时间观察） |
+| P2 | `CaptureEvidenceBatch` + `Engine.CaptureBatch` + `writeSpoolBatch` + hook transcript 接入 | **已完成** |
+| P3 | 开关转正：默认开启，`MEM_EVIDENCE_BATCH=0` 仅作回滚；单条路径保留用于 spool 回放/显式单条 | **已转正（默认开启）** |
 
-**回滚**：关闭 `MEM_EVIDENCE_BATCH` 即可，单条路径保持完整可回退。**开启方式**：在启动宿主的环境中导出 `MEM_EVIDENCE_BATCH=1`（hook 子进程继承环境变量），或由宿主配置注入；不要改 `settings.json` 里的 hook 命令行。
+**回滚**：显式设置 `MEM_EVIDENCE_BATCH=0` 即回到逐条路径（hook 子进程继承宿主环境变量），单条路径保持完整可回退。**验证入口**：`CGO_ENABLED=0 go test ./cmd/mem -run TestObserveStopEvidenceBatchSwitch -count=1`，表驱动覆盖「未设置 / `1` / `0`」三种取值，并断言审计 `batch` 字段与实际路径一致（默认与 `1` 为 `true`，`0` 为 `false`）。
 
-**P3 转正前提（2026-11-19 修正）**：P3 要求「连续 2 个 12h 窗口观察」，但 `launchctl setenv`
-只对**此后启动**的进程生效——本机三个 WorkBuddy 实例分别在 9-15 / 9-16 / 10-13 启动，
-开关根本没有传进它们的 hook 子进程。因此「已观察两个窗口」从未成立过（`ps eww` 可复核）。
-要转正，先靠 `stop` 事件新增的 `batch` 字段确认批量确实在跑，再谈观察期。
+**转正记录（2026-11-27）**：此前 `MEM_EVIDENCE_BATCH=1` 依赖宿主环境注入，而 `launchctl setenv` 只对**此后启动**的进程生效（本机三个 WorkBuddy 实例启动更早，开关没进 hook 子进程），「已观察两个窗口」的旧前提从未成立。现改为默认开启，不再依赖环境注入；历史开关问题通过 `stop` 事件的 `batch` 字段即可复核。
 
 ## 5. 风险与必守回归
 
@@ -104,7 +101,7 @@
    其中约 9s 在首批提交前（解析/清洗/构造），约 9s 在 4 次批量写账。结论：批量解决的是
    归档 fsync 的**次数**，不解决单行 DB+FTS 成本；R10 的硬兜底改为 Stop 侧 8s 时间预算
    （`cmd/mem/observe.go:transcriptStopBudget`），超预算停块边界、游标续传。
-2. R10 连续 3 个 12h 窗口 PASS；R11 不再因单批写入反复越线。**P3 待观察**（需先开启开关）。
+2. R10 连续 3 个 12h 窗口 PASS；R11 不再因单批写入反复越线。**P3 已转正（默认开启）**，回滚方式见 §4。
 3. 归档文件数显著下降（每批一个，而非每条一个）。**已实测 94 → 2**。
 4. `make test` / `make cover-gate` / `make test-watch` 全绿，覆盖率下限不下调。
 5. 重放两次不新增 observations 行，`archive_hash` 稳定。**已实测重放新增 0 行**；`archive` 账为 `(from_seq=1, to_seq=93, raw_count=93)`，JSONL 行数守恒 94。

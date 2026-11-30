@@ -139,7 +139,7 @@ Cursor 的 `hooks.json` 需要 `version: 1`、事件名 camelCase（`mem init` �
 
 **MCP 不是 `install.sh` 或 `mem init` 装的**：前者只放二进制，后者只写 hooks。
 MCP 必须两步都完成才算接入：宿主侧声明（文件或面板）+ 宿主侧信任/开关。
-暴露 8 个工具：`search` / `add` / `ls` / `touch` / `recall_context` / `candidates_ls` / `accept` / `reject`。
+暴露 8 个工具：`search` / `add` / `ls` / `touch` / `recall_context` / `review_ls` / `review_withdraw` / `maintain_wake`。
 只写 `mcp.json` 而没做第二步 = 未接入。各宿主的声明位置与面板动作见 §8。
 
 完成判据：会话工具列表出现 `mcp__v2mem__search` 等工具；WorkBuddy 另有批准记录。
@@ -157,6 +157,20 @@ bash scripts/verify-install.sh --harness <宿主> --runtime --window 12h   # 追
 
 完成判据：无 `FAIL`。`WARN` 按条目处理：MCP 未批准去开面板，多份 mem 收敛来源，
 事件数不足重跑 `mem init`。`INFO` 只表示当前不构成判据。
+
+### S5.1 定时任务（可选）
+
+装完后配置两个**分开**的定时任务，不要混跑：
+
+```bash
+scripts/watch-v2mem.sh --window 12h   # 只读巡检：只报判据，正文零写
+mem maintain --stage=close            # 写作业：写周期文件，再清 7 天前的中间数据
+```
+
+每 12h 各跑一次。巡检脚本正文不得出现写子命令；周期关闭单独授权。无会话时由
+`mem maintain --stage=close` 定时补跑。产物在 `<db 目录>/periods/`：
+`<period>.metrics.md` 留 8 个周期、`<period>.samples.md` 留 4 个周期；其余中间数据
+最多保留 7 天，记忆内容不按 7 天删除。口径见 [`design-period-artifacts.md`](./design-period-artifacts.md)。
 
 ### S6 可选：配置模型来源（判定器 / 蒸馏）
 
@@ -182,13 +196,15 @@ mem setup --undo       # 回退到上一次写盘前
 可加 `--provider deepseek|openai` 指定供应商（缺省沿用文件里的 provider，仍为空则 deepseek）；
 `--dry-run` 走同样流程但不写盘。
 
-配好模型后**积压自动判定默认开启**：候选 ≥20 条时，在会话结束时由钩子后台拉起一次判定，
-子进程默认带 `--apply-reject --apply-accept`：reject 直接落库（冲突类跳过），accept 仍过提交矩阵。
-有 24h 冷却。开关写在 `model.json` 的 `auto_spawn`（缺省=开，显式 false=关），
-`mem setup --status` 能看到；关闭用 `mem setup --mode off`，临时关闭可设 `MEM_JUDGE_SPAWN=0`。
-不要依赖 `export MEM_JUDGE_SPAWN=1` 来开启——宿主钩子不继承交互 shell 的环境变量。
-手动 `mem judge` 默认仍是影子；回滚用 `mem review rollback --model-tag <tag>`。
-详见 [`design-admission.md`](./design-admission.md) §3 / [`design-data-lifecycle.md`](./design-data-lifecycle.md) §7。
+配好模型后**积压自动判定默认开启**：最老未判定 pending 满 **1 天**时，在会话结束时由钩子后台拉起一次判定，
+子进程默认带 `--apply-reject --apply-accept`：reject 直接落库（冲突类跳过），accept 仍过提交矩阵，
+接受项写成**未审核记忆**（带 `model_tag` / `prompt_hash` / `actor` 归因）。
+有 24h 冷却；20 条只是单批上限，不再是触发阈值。开关写在 `model.json` 的 `auto_spawn`
+（缺省=开，显式 false=关），`mem setup --status` 能看到；关闭用 `mem setup --mode off`，
+临时关闭可设 `MEM_JUDGE_SPAWN=0`。不要依赖 `export MEM_JUDGE_SPAWN=1` 来开启——宿主钩子不继承交互 shell 的环境变量。
+手动 `mem judge` 不加 apply 时只写 verdict，是调试口；复核用 `mem review ls` 与
+`review confirm|correct|withdraw|restore`，整批回滚用 `mem review rollback --model-tag <tag>`。
+详见 [`design-admission.md`](./design-admission.md) §3 / [`design-data-lifecycle.md`](./design-data-lifecycle.md) §6。
 
 完成判据：`mem setup --status` 显示 `mode`（`cli` / `api` / `off`）、`api_key` 掩码与
 `auto_spawn`（开 / 关）；真正的 `mem judge` 不再报「判定器不可用」。
@@ -356,6 +372,6 @@ Trae 自己写入 `~/Library/Application Support/Trae CN/User/mcp.json`；启用
 |---|---|
 | 检索 | MCP `search` / `recall_context` 的 `query` 必填；`layer=observation` 才看得到近期痕迹 |
 | 写入 | MCP `add` 的 `content` 必填；一条只记一个原子事实；真正用上了再 `touch` |
-| 蒸馏 | `distill` 不在 MCP；走 CLI `mem distill --provider none --session <id>`，候选必须显式 `accept` / `reject` |
+| 蒸馏 | `distill` 不在 MCP；走 CLI `mem distill --provider none --session <id>`。候选由 judge / maintain 自动裁决，人工用 `mem review ls` 复核，误拒用 `review requeue` 回捞 |
 
 P/D/X/T 类码见 [`VALUE.md`](./VALUE.md) §1.2；显式裁决见 [`design-write-governance.md`](./design-write-governance.md) §12。

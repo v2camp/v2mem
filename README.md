@@ -21,13 +21,8 @@ mem search "同步目录"
 
 ## 它解决什么问题
 
-AI 工具的"长期记忆"通常是一个每轮都注入的 Markdown 文件（`AGENTS.md`、`MEMORY.md`）。
-它有两个硬约束：**有容量上限**，且**灌满即被尾部截断**。于是会陷入循环：
-
-```
-细节不断写进该文件 → 逼近上限 → 人工"压缩"（蒸馏/下沉/删减）→ 又慢慢涨回来 → 再压缩
-```
-
+AI 工具的"长期记忆"通常是一个每轮注入的 Markdown 文件（`AGENTS.md`、`MEMORY.md`）：
+有容量上限，且灌满即被尾部截断，于是陷入「细节写入 → 逼近上限 → 人工压缩 → 又涨回 → 再压缩」。
 根因是把它当成了知识库。本项目的做法是**分成两级**：
 
 | 层 | 载体 | 内容 | 是否进上下文 |
@@ -43,10 +38,7 @@ AI 工具的"长期记忆"通常是一个每轮都注入的 Markdown 文件（`A
 ## 安装
 
 完整的分步安装（含冲突审查、MCP 注册与安装后校验）见 [`docs/install.md`](./docs/install.md)。
-
-```
-v2mem 有两条安装路径，二选一即可；模型配置是可选项，装完再配也不迟。
-```
+两条安装路径二选一即可；模型配置是可选项，装完再配也不迟。
 
 | 路径 | 适用 | 安装 | 更新 |
 |:---|:---|:---|:---|
@@ -68,34 +60,31 @@ make build                                                   # → bin/mem
 ln -sf "$PWD/bin/mem" "$(go env GOPATH)/bin/mem"             # 覆盖式软链
 ```
 
-预编译文件名：`mem-darwin-amd64`、`mem-darwin-arm64`、`mem-linux-amd64`、`mem-linux-arm64`、`mem-windows-amd64.exe`，
-另有 `checksums.txt`（五个文件的 SHA256）。`latest` 下载 `…/releases/latest/download/<文件名>`；`--version vX.Y.Z` 下载 `…/releases/download/vX.Y.Z/<文件名>`。
-
-安装脚本会下载 `checksums.txt` 校验目标二进制：哈希不符即拒绝落地并回退源码构建；**v0.5.1 及更早的 Release 没有该清单**，此时打印一次 WARN 并跳过校验（向后兼容）。
-清单与二进制同源于同一个 Release，只防传输损坏与错配，**不等于发布者签名**。
-
-这些文件由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `vX.Y.Z` tag，或于 Actions 里手动跑 `release` 时上传。main 上自动打 tag 仍先过 `eval-gate`；托管 runner 没有金标准对应的记忆库时这一步会失败，不会上传。推 tag 或手动跑 workflow 只再要求覆盖率门禁。某个版本的 Release 里还没有这些产物、或 SHA256 校验不符时，安装脚本回退到源码构建（需要本机已有 `git` 和 `go`）。
+预编译文件名：`mem-<os>-<arch>`（darwin / linux 各 amd64、arm64，另有 `mem-windows-amd64.exe`），
+同 Release 附 `checksums.txt`。`latest` 取 `…/releases/latest/download/<文件名>`，`--version vX.Y.Z` 取对应 tag。
+脚本用 `checksums.txt` 校验目标二进制（只防传输损坏与错配，不等于签名）；v0.5.1 及更早没有清单时打印 WARN 并跳过校验。
+清单或产物缺失、校验不符时回退源码构建（需要本机已有 `git` 和 `go`）。产物由
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 在推 `vX.Y.Z` tag 或手动跑 `release` 时上传。
 
 Windows 只有 amd64 预编译，且脚本要在 Git Bash / MSYS 里跑（cmd.exe 不行）。默认 `~/.local/bin` 通常不在 Windows Path 中，请加 `--dir`。这条路径没有在 Windows runner 上实测。
 
-> ⚠️ **两条路径会互相覆盖**：`make install`（`go install`）会在 `$GOPATH/bin` 写入**真实文件**，覆盖已存在的软链。
-> 想回发布版就重跑 curl 安装；想回开发软链就重跑上面的 `ln -sf`。发布版与软链处于不同安装目录，互不冲突。
-> ⚠️ **worktree 里构建不生效**：软链固定指向主仓库的 `bin/mem`，在 `.worktree/<任务>/` 下 `make build`
-> 只更新该 worktree 自己的产物。要验证分支行为，得在该 worktree 里重跑一次上面的 `ln -sf`（`$PWD` 即该 worktree），
-> 切回主仓库后再跑一次。也因此**分支合入 main 并清理后要重建主分支**，否则验证到的仍是旧二进制（见 `AGENTS.md` 任务流程）。
+> ⚠️ **两条路径会互相覆盖**：`make install`（`go install`）会在 `$GOPATH/bin` 写入**真实文件**，覆盖软链。
+> 想回发布版就重跑 curl 安装；想回开发软链就重跑 `ln -sf`。
+> ⚠️ **worktree 里构建不生效**：软链固定指向主仓库的 `bin/mem`，在 `.worktree/<任务>/` 下构建只更新该 worktree；
+> 验证分支要在该 worktree 重跑 `ln -sf`，切回主仓库再跑一次。**合入并清理后要重建主分支**，否则验证到的是旧二进制。
 > 发版步骤见 [`docs/DEVELOPER.md`](./docs/DEVELOPER.md)。
 
 ### 安装失败排查
 
-一行 `curl | bash` 若卡在拉取脚本本身（`raw.githubusercontent.com` 不可达），脚本没执行就不会有任何回退提示。拆成分步执行，可以看清是哪一段断了：
+若卡在拉取脚本本身（`raw.githubusercontent.com` 不可达），拆成分步执行看清断点：
 
 ```bash
 curl -fsSL -o /tmp/v2mem-install.sh https://raw.githubusercontent.com/v2camp/v2mem/main/scripts/install.sh
-bash /tmp/v2mem-install.sh --dry-run
+bash /tmp/v2mem-install.sh --dry-run   # 只打印 URL 与安装目录，不联网、不建目录
 bash /tmp/v2mem-install.sh
 ```
 
-`--dry-run` 只打印将使用的 URL、校验清单 URL 与安装目录，不联网、不建目录。源码回退同样需要 `git` + `go` 且要能访问 GitHub；机器没有 Go 时，优先保证预编译下载通道可达，或从 Release 页面手动下载对应平台的二进制，改名为 `mem` 放进 PATH。
+源码回退需要 `git` + `go` 且能访问 GitHub；没有 Go 时优先保证预编译通道可达，或从 Release 手动下载二进制改名为 `mem` 放进 PATH。
 
 ---
 
@@ -119,11 +108,8 @@ mem init              # 扫描本机 AI 工具 → 选择要注入钩子的工�
 
 ## 三种接入方式
 
-| 方式 | 适合 | 入口 |
-|:---|:---|:---|
-| **CLI** | 手工记/查，脚本与定时任务 | `mem add` / `mem search` / `mem ls` … |
-| **AI 工具钩子** | 你在用的 Agent 自动注入/记录 | `mem init`（下面「接入 AI 工具」） |
-| **MCP server** | 任何支持 MCP 的工具按需调用 | `mem mcp`（下面「MCP server」） |
+**CLI**（手工记/查、脚本与定时任务，`mem add` / `mem search` / `mem ls` …）·
+**AI 工具钩子**（`mem init`，自动注入/记录）· **MCP server**（`mem mcp`，任何支持 MCP 的工具按需调用）。
 
 ### 接入 AI 工具（钩子）
 
@@ -155,11 +141,9 @@ Cursor 用 `mem init --harness cursor` 注册六个原生事件（不靠只配 M
 
 ### MCP server
 
-`mem mcp` 暴露 8 个工具：`search`（检索；`layer` 为 `memory` / `observation` / `both`，默认只查已定记忆）、`add`（写入，相同内容自动覆盖）、
-`ls`（列出）、`touch`（记录命中）、`recall_context`（只读，把类码和命中拼成一段文本；`query` 必填，`layer` 与 search 相同），
-以及复核视图三件（S12 §12.3 统一后取代候选裁决三件）：`review_ls`（只读一屏四态复核队列）、`review_withdraw`（把已入库的可疑记忆撤回，退出检索、行与证据保留）、`maintain_wake`（无钩子 Harness 的维护兜底，唤醒一次幂等的 `mem maintain`）。
-`distill` 仍不进 MCP。撤回是人工唯一剩余的否定动作：出错撤回，而不是逐条裁决。
-MCP **不是安装脚本的一部分**：`install.sh` 只放二进制，`mem init` 只写 hooks；MCP 要完成「声明 + 宿主信任/开关」两步才算接入。
+`mem mcp` 暴露 8 个工具：`search` / `add` / `ls` / `touch` / `recall_context`（读写核心，`layer` 默认只查已定记忆），
+以及 `review_ls` / `review_withdraw` / `maintain_wake`（一屏四态复核、撤回、无钩子 Harness 的维护兜底）。
+`distill` 不进 MCP；撤回是人工唯一剩余的否定动作。MCP **不是安装脚本的一部分**：要完成「声明 + 宿主信任/开关」两步才算接入。
 
 ```json
 { "mcpServers": { "v2mem": { "type": "stdio", "command": "mem", "args": ["mcp"] } } }
@@ -167,13 +151,11 @@ MCP **不是安装脚本的一部分**：`install.sh` 只放二进制，`mem ini
 
 GUI 宿主不继承 shell 的 PATH，实际配置时建议把 `command` 写成绝对路径（如 `~/.local/bin/mem`）。
 
-- **Claude Code**：`claude mcp add v2mem -- mem mcp`（或写入项目 `.mcp.json` 的 `mcpServers`），首次需信任
-- **Codex**：`~/.codex/config.toml` 的 `[mcp_servers.v2mem]`，首次需信任
-- **WorkBuddy**：`~/.workbuddy/mcp.json` 必须带 `"type": "stdio"`；再到「自定义连接器 → 添加 MCP → 保存 → 信任」
+- **Claude Code**：`claude mcp add v2mem -- mem mcp`（或项目 `.mcp.json`）；**Codex**：`~/.codex/config.toml` 的 `[mcp_servers.v2mem]`；两者首次需信任
+- **WorkBuddy**：`~/.workbuddy/mcp.json` 必须带 `"type": "stdio"`，再到连接器页「添加 MCP → 保存 → 信任」
 - **Trae / Qoder 系**：走宿主 MCP 面板，不靠手写文件；步骤见 [`docs/install.md`](./docs/install.md) S4
 
-MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval activity` 的评测样本。
-清单内宿主都走 hooks 通道（11 个 native + 1 个桥接，含 Cursor 的六个原生事件），不需要 skill 兜底；无 hook 的临时环境直接用 CLI 或 MCP，命令要点见 [`docs/install.md`](./docs/install.md) §8.4。
+MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval activity` 的评测样本。清单内宿主都走 hooks 通道（11 个 native + 1 个桥接，含 Cursor 的六个原生事件），不需要 skill 兜底；无 hook 的临时环境直接用 CLI 或 MCP，命令要点见 [`docs/install.md`](./docs/install.md) §8.4。
 
 ---
 
@@ -189,13 +171,18 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 | `mem touch <id\|前缀>` | 记录一次命中：刷新 `last_seen_at`、累加 `access_count`。衰减机制的输入 |
 
 **生命周期**：`mem gc [--max-idle DUR] [--min-salience F] [--no-backup]`（回收：TTL 到期 + 久未命中**且**低重要性）
-· `mem gc --obs [--max-age DUR]`（只删观测行）· `mem gc --evidence [--evidence-grace DUR]`（删**已无观测引用**的归档段与磁盘文件；可与 `--obs` 合跑，顺序固定为观测在前）
-· `mem gc --audit [--audit-age DUR]`（只删审计账本：超期 `distill_runs` / `read_traces`，默认 720h；**每个会话留一条蒸馏游标**，活跃会话的轨迹不动）
+· `mem gc --obs [--max-age DUR]`（只删观测行，默认 7 天）· `mem gc --evidence [--evidence-grace DUR]`（删**已无观测引用**的归档段与磁盘文件；可与 `--obs` 合跑，顺序固定为观测在前）
+· `mem gc --audit [--audit-age DUR]`（只删审计账本：超期 `distill_runs` / `read_traces`，默认 168h；**每个会话留一条蒸馏游标**，活跃会话的轨迹不动）
 · `mem consolidate [--threshold F] [--no-backup]`（相似知识归并，留 1 条、其余置 `superseded_by`）
 · `mem forget <id\|前缀>`（删除一条）
+· `mem maintain [--stage proposal|adjudicate|consolidate|snapshot|close|gc|all] [--dry-run]`（写侧唯一维护入口；`gc` 阶段的中间数据默认 7 天）
 `gc` / `consolidate` 是破坏性操作，执行前**自动备份库快照**到 `<库目录>/backup/`；空库或加 `--no-backup` 则跳过。
 证据归档**按引用准出**：观测还在、段就必须留（否则记忆会显示「有证据」却打不开），所以 `--evidence` 单跑在观测未回收时释放 0 字节，属预期。
-审计账本**按会话结束准出**：`read_traces` 是注入去重依据（按 session 无时间窗读），`distill_runs` 是蒸馏游标（每会话 `MAX(finished_at)`），两者都不能按年龄一刀切。
+审计账本**按会话结束准出**（默认 7 天）：`read_traces` 是注入去重依据，`distill_runs` 是蒸馏游标，两者都不能只看年龄。
+
+**周期关闭**：`mem maintain --stage=close`（写周期指标/样本 → 标记关闭 → 清 7 天中间数据；幂等，可重复跑）
+· `--dry-run` 只看将写什么、将删多少，零写。记忆内容不按 7 天删除；周期文件与全部中间数据的口径见
+[`docs/design-period-artifacts.md`](./docs/design-period-artifacts.md)。
 
 **跨设备**：`mem export [文件.jsonl]` / `mem import <文件.jsonl>`（按 `(content_hash, project)` 归并，**幂等**）· `mem sync <remote>`（git 拉→三方合并→推，`content_hash+updated_at` 最近者胜、冲突并存打标记，`--abort` 复原；写前自动备份）。
 ⚠️ **绝不要同步 `mem.db` 本体** —— 写入中途的同步会损坏 SQLite；`export/import` 与 `sync` 都只走导出的 JSONL。
@@ -203,9 +190,9 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 **Level 1 文件运维**：`mem ingest <文件.md...>`（把既有 md 机械化搬进库，幂等；写侧治理含 `--source harness-summary` 锚定"任务收尾汇总"双路径写）
 · `mem budget --file <文件> [--max-chars N]`（检查注入文件是否超预算，超限非零退出）
 · `mem notes`（先输出类码表 P/D/X/T，再输出硬规则小字条：`kind=rule`/全局高优先，一行一条、幂等；正文由 SessionStart 注入承载，每轮检索侧再去重，`MEM_NO_NOTES=1` 让检索侧也回退到原始注入）
-· `mem distill --proposal`（从证据 Bundle 抽候选，**不**写永久记忆；`--quarantined` / `--requeue` / `--gaps` 为运维出口）· `mem review ls [--state pending|all]`（一屏四态复核队列，按工程就近查看）· `mem review withdraw <memoryID>`（误入库撤回）· `mem accept` / `mem reject`（兼容保留，单条裁决；下一轮随 P4/灰度删除）
+· `mem distill --proposal`（从证据 Bundle 抽候选，**不**写永久记忆；`--quarantined` / `--requeue` / `--gaps` 为运维出口）· `mem review ls [--state pending|all]`（一屏四态复核队列，按工程就近查看）· `mem review withdraw <memoryID>`（误入库撤回）· `mem review requeue <candidateID|前缀>... | --all-failed`（把 failed 放回 pending 重判：attempt 归零、清判定痕迹、记 reopen 裁决；只动 failed，quarantined 与已裁决态不放开）· `mem accept` / `mem reject`（兼容保留，单条裁决；下一轮随 P4/灰度删除）
 · `mem import-transcript --file <claude.jsonl>`（只写观测；候选由 proposal 蒸馏产出）
-· `mem gc --candidates`（pending 14 天过期，已采纳行 90 天后删除，不动记忆）
+· `mem gc --candidates`（pending 超 7 天标过期，已裁决行超 7 天删除，不动记忆）
 
 **接入与钩子**：`mem harness`（列出 12 个工具入口）· `mem init`（写入钩子配置）· `mem uninstall`（反向移除，`--all` 一键）
 · `mem hook`（钩子入口：读 stdin JSON、写 stdout；同一事件重复触发只注入一次，`--dedup-window` 默认 10s）
@@ -227,14 +214,18 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 
 ## 数据与隐私
 
+**最终产物只有三类**：记忆内容（`mem.db` 的 `memories`，不按 7 天删除）、周期指标
+（`periods/<period>.metrics.md`）、周期样本（`periods/<period>.samples.md`）。其余中间数据
+默认最多保留 **7 天**，由 `mem maintain --stage=close` 在周期文件写成功后清理。
+
 | 路径 | 内容 |
 |:---|:---|
 | `~/.v2mem/mem.db` | 记忆库本体（SQLite，WAL） |
+| `~/.v2mem/periods/` | 周期产物：`<period>.metrics.md`（留 8 个周期）/ `<period>.samples.md`（留 4 个周期），权限 `0600` |
 | `~/.v2mem/audit.jsonl` | 审计日志：每次检索的真实 query、命中的记忆、耗时。超过 5MB 自动轮转并保留 3 份归档（`audit.jsonl.1`…`.3`） |
 
-**审计日志会记录真实提问原文**。它只用于评测，删掉它不影响记忆库。
-不便留痕时用 `--no-audit`（`mem search`）或 `--audit -`（`mem hook`）关闭。
-观测摘要、候选正文、`mem add` 和审计 query 共用一套密钥打码；本地调试可加 `--no-scrub`。MCP `add` 始终打码。
+**审计日志会记录真实提问原文**。它只用于评测，删掉不影响记忆库；不便留痕时用 `--no-audit`（`mem search`）或 `--audit -`（`mem hook`）关闭。
+观测摘要、候选正文、`mem add` 和审计 query 共用一套密钥打码；本地调试可加 `--no-scrub`，MCP `add` 始终打码。
 `mem.db` **不要放在 iCloud / Dropbox / Syncthing 等同步目录里**。
 
 ---
@@ -256,12 +247,8 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 
 ## 已知边界
 
-1. **向量检索（M5b）暂缓**：`sqlite-vec` 的 Go 绑定当前不可用（锁在落后 18 个小版本的驱动上，
-   唯一能编译的组合运行时报 wazero 特性错）。建议先做零成本替代项：复用已实现的 MinHash 签名 + RRF 融合（§13）
-2. **TraeWork 钩子路径来自应用包静态分析**（面板未暴露 hooks 选项，尚未观察到真实会话触发）。
-   验证：用一次后看 `mem audit --tail 5` 是否出现 `prompt-submit` 记录。
-   WorkBuddy 已实机验证：用户级钩子读 `~/.workbuddy/settings.json`，**不是** `~/.codebuddy/settings.json`
-   （判据 `WORKBUDDY_CONFIG_DIR`；写错文件的症状是「配置正确但审计零记录」）
+1. **向量检索（M5b）暂缓**：`sqlite-vec` 的 Go 绑定当前不可用（锁在落后 18 个小版本的驱动上，唯一能编译的组合运行时报 wazero 特性错）；先复用已实现的 MinHash 签名 + RRF 融合（§13）
+2. **TraeWork 钩子路径来自应用包静态分析**（面板未暴露 hooks 选项，尚未观察到真实会话触发）。验证：用一次后看 `mem audit --tail 5` 是否出现 `prompt-submit`。WorkBuddy 已实机验证读 `~/.workbuddy/settings.json`，**不是** `~/.codebuddy/settings.json`
 3. **检索退化是启发式**：只在精确表达式 0 命中时才放宽，不做更聪明的查询改写
 4. **审计日志记录提问原文**，见上文「数据与隐私」
 
@@ -282,12 +269,14 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 | [`docs/design-capture.md`](./docs/design-capture.md) | 所有者 / 开发者 | **捕获层架构**：多 harness 的 `CaptureEvent` 契约、A/B/C/D 捕获阶梯、适配器一致性测试、artifact 扫描边界与「事实源/查询源」划分 |
 | [`docs/design-speaker-attribution.md`](./docs/design-speaker-attribution.md) | 所有者 / 开发者 | **说话人归属**：用户请求与 AI 产出怎么进记忆；参照应用对照、分源提炼、`attributed_to`、反回声规则与验收数据 |
 | [`docs/design-write-governance.md`](./docs/design-write-governance.md) | 所有者 / 开发者 | **写侧治理**：三态（观测/候选/采纳）、写必由 LLM 决策、channel 与来源标记；§12 候选裁决自动化闭环（触发点、MCP 显式裁决、R8 分组、采纳率前提） |
-| [`docs/design-admission.md`](./docs/design-admission.md) | 所有者 / 开发者 | **准入判定**：判定器实现（理由码、模型/CLI 接入、批量回滚）；事前门槛已由 `design-data-lifecycle` §6 取代，影子期降级为标定工具 |
-| [`docs/design-data-lifecycle.md`](./docs/design-data-lifecycle.md) | 所有者 / 开发者 | **数据动线与统一维护**：准入→准出唯一证据流、`mem maintain`、Harness 唤醒拓扑、处理 SLA、模型自动裁决 + 人工后审核、引用保护与终态出口、命令面简化、P0–P4 实施顺序（改生命周期/GC/提交矩阵/命令面前先读） |
+| [`docs/design-admission.md`](./docs/design-admission.md) | 所有者 / 开发者 | **准入判定**：最老 pending 1 天触发、自动 accept/reject、未审核记忆与复核/rollback、理由码与模型/CLI 接入 |
+| [`docs/design-data-lifecycle.md`](./docs/design-data-lifecycle.md) | 所有者 / 开发者 | **数据动线与统一维护**：准入→准出唯一证据流、`mem maintain`、Harness 唤醒拓扑、7 天中间数据保留、模型自动裁决 + 人工后审核、引用保护与终态出口、命令面简化、P0–P4 实施顺序（改生命周期/GC/提交矩阵/命令面前先读） |
+| [`docs/design-period-artifacts.md`](./docs/design-period-artifacts.md) | 所有者 / 开发者 | **周期产物与 7 天中间数据**：三类最终产物、周期关闭先写后删、TTL 表、周期文件格式与保留期、休眠补关、安全清理（改 close / retention / 周期文件前先读） |
+| [`docs/superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md`](./docs/superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md) | 所有者 / 开发者 | **证据生命周期重构规格（v2）**：观测按龄回收、记忆证据复用归档道做快照段、guard 净删两处（改 GC 或证据链前先读） |
 | [`docs/design-content-enhance.md`](./docs/design-content-enhance.md) | 所有者 / 开发者 | **正文提炼**：`mem repair content` 的选择器、enhance-v2 提示词、改写写路径与状态语义、归档与按 tag 回滚、`VALUE.md` 例外三条件与未决（改 `repair content` 前先读） |
 | [`docs/design-eval-flows.md`](./docs/design-eval-flows.md) | 开发者 | **动线级 e2e 评测（TDD）**：准出率 100% 与严密度口径、U1–U8 用户动线矩阵、逐跳内容流转 case、账本对账形态、随 P 阶段交付节奏 |
 | [`docs/acceptance-automation.md`](./docs/acceptance-automation.md) | 所有者 / 开发者 | **自动化闭环多波验收**：maintain 自动裁决、scope、eval prod 剖面、`--stage`、detach、cursor 回收的实测证据、灰度指标与未决项 |
-| [`docs/design-write-batch.md`](./docs/design-write-batch.md) | 所有者 / 开发者 | **写侧延迟治本**：批量归档方案 B 的实证依据、契约核查、账本/幂等设计与分阶段灰度（改 `writeArchive` 前先读） |
+| [`docs/design-write-batch.md`](./docs/design-write-batch.md) | 所有者 / 开发者 | **写侧延迟治本**：批量归档方案 B 的实证依据、契约核查、账本/幂等设计与分阶段落地和转正（改 `writeArchive` 前先读） |
 | [`docs/install.md`](./docs/install.md) | 使用者 / 所有者 | **安装与接入唯一文档**：六条原则、冲突审查、S0–S6、A–D 校验、宿主矩阵与细节、回滚、多机记录 |
 | [`docs/ops-watch.md`](./docs/ops-watch.md) | 所有者 / 未来的 agent | **运行观测**：装好之后的动线与判据表、冷启动期例外、异常处置、12h 巡检调度（改判据先读） |
 | [`docs/exp-project-seed.md`](./docs/exp-project-seed.md) | 所有者 / 开发者 | **实验**：工程记忆覆盖度对注入的影响（0%→57%）、写入粒度与配额竞争的实测、已部署种子与回退方式 |

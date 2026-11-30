@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/v2camp/v2mem/internal/commit"
 )
 
 // 准入判定（docs/design-admission.md）。
@@ -55,17 +57,44 @@ func (s *Store) MarkJudgeVerdictCAS(id, verdict, model, reason string, expectedR
 	return nil
 }
 
-// CountPending 统计全库「还没被判定」的 pending 候选数，供积压触发判定用。
+// CountPending 统计全库「还没被判定」的 pending 候选数。
+//
+// 自动触发判据已改为年龄口径（OldestUnjudgedPendingAge），这里只保留为积压规模的
+// 只读读数（诊断/统计用），不再充当触发阈值。
 //
 // 必须排除 judge_verdict!=”：影子期不改 status，已判的行仍然是 pending；
-// 若照旧全数统计，积压会永远 ≥ 阈值，自动触发每 24h 空跑一次。
-// 用全库而不是按工程：judge 一次处理的就是全库最老的一批，触发条件与它处理的
-// 范围保持一致，否则「某工程 30 条却永不触发」取决于别的工程有没有先到阈值。
+// 若照旧全数统计，积压数会永远虚高，看不出真正的待判规模。
+// 用全库而不是按工程：judge 一次处理的就是全库最老的一批，读数口径与它处理的
+// 范围保持一致，否则「某工程 30 条」会取决于别的工程有多少。
 func (s *Store) CountPending() (int, error) {
 	var n int
 	err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM candidates WHERE status = 'pending' AND judge_verdict = ''`).Scan(&n)
 	return n, err
+}
+
+// OldestUnjudgedPendingAge 返回最老「还没被判定」的 pending 候选有多老（秒）。
+//
+// 触发口径从条数改为年龄：低量工程每天只产生一两条，累计永远到不了 20 条，
+// 按条数触发等于等候选被 7 天保留期清掉。筛选条件与 CountPending 完全一致
+// （status='pending' 且 judge_verdict 为空的记录），两者的「可判集合」不能出现分叉。
+//
+// age = now - min(created_at)，夹到 0（时钟回拨或夹具写入未来时间时不返回负数）；
+// 没有未判定 pending 时返回 0，调用方据此判定「无可判」。只读单次聚合。
+func (s *Store) OldestUnjudgedPendingAge(now int64) (int64, error) {
+	var oldest int64
+	err := s.db.QueryRow(
+		`SELECT COALESCE(MIN(created_at), 0) FROM candidates WHERE status = 'pending' AND judge_verdict = ''`).Scan(&oldest)
+	if err != nil {
+		return 0, err
+	}
+	if oldest <= 0 {
+		return 0, nil
+	}
+	if age := now - oldest; age > 0 {
+		return age, nil
+	}
+	return 0, nil
 }
 
 // JudgedReject 是「模型判了否决、但还没人裁决」的候选，供批量清积压用。
@@ -204,4 +233,62 @@ func (s *Store) MarkJudgeInvalidOutput(id, reason string) (string, error) {
 		return nil
 	})
 	return final, err
+}
+
+// RequeueFailedCandidate 把 failed 候选放回 pending，供人工在修好上游（模型认证、网络、
+// 提示词/模板漂移）后重判，而不是只能等 R15 TTL 过期。
+//
+// 边界（为什么只放 failed，不放 quarantined）：
+//   - failed 按 docs/design-eval-flows.md §3.3 本就属于「还在重试队列里」的非终态；
+//     此前它没有回到 pending 的合法路径，等于把「可重试」变成了事实终态——
+//     一次整批非法输出（如 CLI 未认证返回空）就会把一批正常候选钉死。
+//   - quarantined 是人工确认后的隔离终态（attempt 已到 JudgeInvalidRetryLimit），
+//     解除隔离要连同根因一起复核，不能用一个通用 requeue 顺手放开。
+//   - accepted/rejected/expired 有明确裁决，回退走 mem review rollback（会删记忆、记 reopen），
+//     语义与这里不同，不复用。
+//
+// 副作用都写在同一事务里，保证「状态回到 pending」与「痕迹被清」不出现半截：
+// attempt 归零（重新给满重试预算）、judge_verdict/judge_model/judge_reason 清空
+// （否则 judge 的「只取未判」会跳过它，requeue 等于白做）、decided_at 清空、
+// revision+1（并发裁决过的行靠 CAS 落败，不覆盖别人的新决定）、
+// 并记一笔 reopen 裁决，让「为什么又回到 pending」可追溯。
+func (s *Store) RequeueFailedCandidate(idOrPrefix string) (*Candidate, error) {
+	view, err := s.ResolveCandidate(idOrPrefix)
+	if err != nil {
+		return nil, err
+	}
+	err = s.withImmediateTx(func(ctx context.Context, q sqlQuerier) error {
+		res, err := q.ExecContext(ctx, `UPDATE candidates
+			SET status = 'pending', decided_at = NULL, status_reason = '',
+			    attempt = 0, judge_verdict = '', judge_model = '', judge_reason = '',
+			    revision = revision + 1
+			WHERE id = ? AND status = 'failed' AND revision = ?`,
+			view.ID, view.Revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			// 区分「不是 failed」与「revision 被并发推进」：两者的处置完全不同。
+			var cur string
+			if scanErr := q.QueryRowContext(ctx,
+				`SELECT status FROM candidates WHERE id = ?`, view.ID).Scan(&cur); scanErr != nil {
+				return scanErr
+			}
+			if cur != "failed" {
+				return fmt.Errorf("%w: 候选 %s 状态为 %s，只有 failed 可以 requeue",
+					ErrCandidateClosed, view.ID, cur)
+			}
+			return fmt.Errorf("%w: 候选 %s 在 requeue 期间被并发修改", ErrRevisionConflict, view.ID)
+		}
+		return recordDecision(ctx, q, view.ID, view.Revision, "",
+			commit.ActionReopen, commit.ActorHuman, []string{"requeue_failed"}, "", "", false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.candidateByID(view.ID)
 }

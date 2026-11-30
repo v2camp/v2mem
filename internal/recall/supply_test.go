@@ -285,10 +285,12 @@ type fakeStore struct {
 	writeErr   error
 	traces     []store.ReadTrace
 	traceItems [][]store.ReadTraceItem
+	lastSearch store.SearchQuery
 }
 
-func (f *fakeStore) Search(store.SearchQuery) ([]store.Hit, error) {
+func (f *fakeStore) Search(q store.SearchQuery) ([]store.Hit, error) {
 	f.searchN++
+	f.lastSearch = q
 	return f.hits, f.searchErr
 }
 
@@ -345,6 +347,38 @@ func TestQuerySkipGateDoesNotSearchAndWritesTrace(t *testing.T) {
 	}
 	if len(f.traces) != 1 || f.traces[0].QueryGate != "skip" || f.traces[0].GateReason != GateSkipPleasantry {
 		t.Fatalf("gate 跳过应写轨迹标记: %+v", f.traces)
+	}
+}
+
+// 轨迹写打码后的 query，但真正送进检索的仍是原文：
+// 「能搜到」与「能留痕」是两件事，不能因为打码而降低召回。
+func TestQueryScrubsReadTraceKeepsSearchQuery(t *testing.T) {
+	f := &fakeStore{hits: []store.Hit{
+		hit("aaaaaaaa", "部署脚本放在 scripts 目录", "demo", &store.HitSignals{Precise: 1}),
+	}}
+	q := "部署失败，api_key=sk-live-abcdef123456 怎么排查"
+	res, err := Query(f, QueryOptions{Query: q, Project: "demo", Limit: 3})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if f.lastSearch.Query != q {
+		t.Fatalf("实际检索输入不应被打码，got %q", f.lastSearch.Query)
+	}
+	if len(f.traces) != 1 {
+		t.Fatalf("应写一条轨迹，got %d", len(f.traces))
+	}
+	tr := f.traces[0]
+	if strings.Contains(tr.RawQuery, "sk-live-abcdef123456") {
+		t.Fatalf("raw_query 不得含明文密钥，got %q", tr.RawQuery)
+	}
+	if !strings.Contains(tr.RawQuery, "[redacted]") {
+		t.Fatalf("raw_query 应留下打码痕迹，got %q", tr.RawQuery)
+	}
+	if strings.Contains(tr.FocusQuery, "sk-live-abcdef123456") {
+		t.Fatalf("focus_query 不得含明文密钥，got %q", tr.FocusQuery)
+	}
+	if res.TraceID == "" || res.TraceError != "" {
+		t.Fatalf("轨迹写入应成功: %+v", res)
 	}
 }
 

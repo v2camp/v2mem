@@ -11,15 +11,18 @@ import (
 )
 
 const (
+	// TransientRetention 是中间数据（观测/候选/决策/Bundle 等）的统一保留期。
+	// 单一真理源：cmd 侧与文件侧配置都引用它，不再各自写 7 天字面量。
+	TransientRetention = 7 * 24 * time.Hour
 	// BundleTerminalRetention 是 ok/noop 完成 Bundle 的有界保留期（§2.2「有保留期后回收」）。
-	// 30 天：完成账只需撑过回捞/对账窗口，不是证据本身；删 Bundle 不动任何归档字节，
-	// 归档段仍由 archiveRefGuard 的观测/记忆/候选/活跃范围几条独立保护。
-	// 常量化是为了让 R15 与巡检口径有单一出处，不许散落成魔法数。
-	BundleTerminalRetention = 30 * 24 * time.Hour
-	// DecisionRetention 是孤立决策账的保留窗口，与候选 GC 的 90 天对齐。
+	// 7 天：与其它中间数据统一口径；完成账只需撑过回捞/对账窗口，不是证据本身。
+	// 删 Bundle 不动任何归档字节，归档段去留只由 memory_evidence.archive_hash 决定
+	// （archiveRefGuard 唯一红线）。常量化是为了让 R15 与巡检口径有单一出处。
+	BundleTerminalRetention = TransientRetention
+	// DecisionRetention 是孤立决策账的保留窗口，与候选 GC 的 7 天对齐。
 	// 必须 ≥ 候选 GC 窗口：现存候选的裁决一行都不能动（eval G9 裁决闭环读它），
 	// 只有「候选已被 GC 且决策自己也超窗」的行才允许释放 idempotency_key。
-	DecisionRetention = 90 * 24 * time.Hour
+	DecisionRetention = TransientRetention
 )
 
 // terminalBundleGuard 是完成 Bundle 的引用保护（§8.1 全量引用保护的同一根）：
@@ -105,6 +108,20 @@ func (s *Store) GCTerminalBundles(retention time.Duration) (*BundleGCResult, err
 	return res, nil
 }
 
+// CountTerminalBundles 只读统计超过保留期、且过了引用保护的完成 Bundle 数，
+// 供周期关闭的 --dry-run 报「将删多少」；不写入、不加锁。
+func (s *Store) CountTerminalBundles(retention time.Duration) (int, error) {
+	if retention <= 0 {
+		retention = BundleTerminalRetention
+	}
+	var n int
+	err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM evidence_bundles b
+		 WHERE b.status IN ('ok','noop') AND b.updated_at < ?`+terminalBundleGuard,
+		time.Now().Add(-retention).Unix()).Scan(&n)
+	return n, err
+}
+
 // DecisionGCResult 是一次决策账回收的统计。
 type DecisionGCResult struct {
 	Deleted int `json:"deleted"`
@@ -115,7 +132,7 @@ type DecisionGCResult struct {
 //
 // 幂等键窗口：commit_decisions.idempotency_key 有 UNIQUE 约束。现存候选的裁决
 // 一旦被删，重放同一 (candidate, revision, action) 就会再插一条、绕过幂等；
-// 因此删除条件必须是「候选已不存在」+「决策本身也超 90 天」，两个条件缺一不可。
+// 因此删除条件必须是「候选已不存在」+「决策本身也超 7 天」，两个条件缺一不可。
 // 单条 DELETE 即 SQLite 的原子事务，不另开连接、不留半提交。
 func (s *Store) GCCommitDecisions(retention time.Duration) (*DecisionGCResult, error) {
 	if retention <= 0 {

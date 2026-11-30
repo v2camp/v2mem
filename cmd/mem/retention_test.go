@@ -50,6 +50,14 @@ func newSweepFixture(t *testing.T, now time.Time) string {
 		t.Fatalf("Chtimes(%s): %v", oldDir, err)
 	}
 	writeAt(t, filepath.Join(root, "spawn.log"), 0, now, strings.Repeat("x", 128))
+	// 用 .2 测归档回收：轮转只覆写 .1，若用 .1 会被下一行的 rotateSpawnLog 覆盖。
+	writeAt(t, filepath.Join(root, "spawn.log.2"), 10*testDay, now, "旧轮转档")
+	writeAt(t, filepath.Join(root, "audit.jsonl.1"), 10*testDay, now, "旧审计档")
+	writeAt(t, filepath.Join(root, "audit.jsonl.2"), 1*testDay, now, "新审计档")
+	writeAt(t, filepath.Join(root, "spool", "dead-letter", "sess-bad.jsonl"), 10*testDay, now, "坏行原文")
+	writeAt(t, filepath.Join(root, "spool", "dead-letter", "sess-fresh.jsonl"), 1*testDay, now, "仍在修复窗口")
+	writeAt(t, filepath.Join(root, "enhance", "old-run.jsonl"), 10*testDay, now, "旧改写归档")
+	writeAt(t, filepath.Join(root, "enhance", "fresh-run.jsonl"), 1*testDay, now, "新改写归档")
 	writeAt(t, filepath.Join(root, "spool", "sess", "seg-old.tmp"), 10*testDay, now, "半截段")
 	writeAt(t, filepath.Join(root, "spool", "sess", "seg-old.jsonl"), 10*testDay, now, "完整段")
 	writeAt(t, filepath.Join(root, "spool", "sess", "seg-new.tmp"), time.Hour, now, "刚写的半截段")
@@ -63,11 +71,12 @@ func newSweepFixture(t *testing.T, now time.Time) string {
 
 func sweepCfg() fileRetentionConfig {
 	return fileRetentionConfig{
-		PlansAge:      90 * testDay,
-		BackupsKeep:   3,
-		BackupsAge:    30 * testDay,
+		PlansAge:      7 * testDay,
+		BackupsKeep:   1,
+		BackupsAge:    7 * testDay,
 		SpawnMaxBytes: 32,
 		SpoolTmpAge:   24 * time.Hour,
+		TransientAge:  7 * testDay,
 		CursorAge:     30 * testDay,
 	}
 }
@@ -133,6 +142,28 @@ func TestP4FileSweepReclaimsEachExit(t *testing.T) {
 		!exists(filepath.Join(root, "spool", "sess", "seg-new.tmp")) {
 		t.Error("P4: 完整段与保护期内的 .tmp 不许动")
 	}
+	// 7 天口径：dead-letter / enhance / 轮转归档超期回收，7 天内保留。
+	if got.SpoolDeadLetter != 1 || got.Enhance != 1 || got.SpawnArchives != 1 || got.AuditArchives != 1 {
+		t.Errorf("P4: 新增文件出口计数异常，got %+v", got)
+	}
+	for _, rel := range []string{
+		filepath.Join("spool", "dead-letter", "sess-bad.jsonl"),
+		filepath.Join("enhance", "old-run.jsonl"),
+		"spawn.log.2", "audit.jsonl.1",
+	} {
+		if exists(filepath.Join(root, rel)) {
+			t.Errorf("P4: 超龄 %s 应回收", rel)
+		}
+	}
+	for _, rel := range []string{
+		filepath.Join("spool", "dead-letter", "sess-fresh.jsonl"),
+		filepath.Join("enhance", "fresh-run.jsonl"),
+		"audit.jsonl.2",
+	} {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("P4: 7 天内的 %s 应保留", rel)
+		}
+	}
 	// transcript cursor 有未读余量（Size > Offset）：会话未消费完，必须保留。
 	if !exists(filepath.Join(root, "evidence", "transcripts", "sess.cursor")) {
 		t.Error("P4: 有未读余量的 cursor 必须保留")
@@ -157,6 +188,9 @@ func TestP4FileSweepDryRunWritesNothing(t *testing.T) {
 	if got.Plans < 1 || got.Backups < 1 || got.SpawnRotated < 1 || got.SpoolTmp < 1 || got.CursorsListed < 1 {
 		t.Errorf("P4: dry-run 应给出各类预览计数，got %+v", got)
 	}
+	if got.SpoolDeadLetter < 1 || got.Enhance < 1 || got.SpawnArchives < 1 || got.AuditArchives < 1 {
+		t.Errorf("P4: dry-run 应给出新增文件出口预览，got %+v", got)
+	}
 	after, err := os.ReadFile(filepath.Join(root, "spawn.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -168,6 +202,9 @@ func TestP4FileSweepDryRunWritesNothing(t *testing.T) {
 		filepath.Join("plans", "plan-old.jsonl"),
 		filepath.Join("backup", "mem-1.db"),
 		filepath.Join("spool", "sess", "seg-old.tmp"),
+		filepath.Join("spool", "dead-letter", "sess-bad.jsonl"),
+		filepath.Join("enhance", "old-run.jsonl"),
+		"spawn.log.2", "audit.jsonl.1",
 		filepath.Join("evidence", "transcripts", "sess.cursor"),
 	} {
 		if !exists(filepath.Join(root, rel)) {
@@ -293,6 +330,77 @@ func TestP6GCRetentionActuallyReclaims(t *testing.T) {
 	}
 	if n != 0 {
 		t.Error("P6: --retention 实删应回收 91 天前的 rejected 候选")
+	}
+}
+
+// 旧周期文件：metrics 保留最近 8 个周期、samples 最近 4 个；当前/上一周期不删。
+// 另外验证「超过计数窗口但 7 天内」的文件不被删（7 天口径优先于计数）。
+func TestSweepOldPeriodFilesKeepsRecentAndProtectsCurrent(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	dir := filepath.Join(root, "periods")
+
+	periods := func(n int) []string {
+		out := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, periodID(now.Add(-time.Duration(i)*7*24*time.Hour)))
+		}
+		return out
+	}
+	metrics := periods(10)
+	samples := metrics[:6]
+	for _, p := range metrics {
+		writeAt(t, filepath.Join(dir, p+periodMetricsSuffix), 10*testDay, now, "指标")
+	}
+	for _, p := range samples {
+		writeAt(t, filepath.Join(dir, p+periodSamplesSuffix), 10*testDay, now, "样本")
+	}
+	// 计数窗口外但 7 天内写出的旧周期文件：不按计数规则删。
+	extra := periodID(now.Add(-10 * 7 * 24 * time.Hour))
+	writeAt(t, filepath.Join(dir, extra+periodMetricsSuffix), 1*testDay, now, "刚补写")
+
+	got, err := sweepRetentionFiles(root, now, sweepCfg(), false, true)
+	if err != nil {
+		t.Fatalf("sweepRetentionFiles: %v", err)
+	}
+	if got.Periods != 4 {
+		t.Fatalf("应回收 2 个 metrics + 2 个 samples，got %+v", got)
+	}
+	for _, p := range metrics[:8] {
+		if !exists(filepath.Join(dir, p+periodMetricsSuffix)) {
+			t.Errorf("metrics %s 在最近 8 个周期内，必须保留", p)
+		}
+	}
+	for _, p := range metrics[8:] {
+		if exists(filepath.Join(dir, p+periodMetricsSuffix)) {
+			t.Errorf("metrics %s 超出最近 8 个周期且超 7 天，应回收", p)
+		}
+	}
+	if !exists(filepath.Join(dir, extra+periodMetricsSuffix)) {
+		t.Error("超出计数窗口但 7 天内写出，不应删除")
+	}
+	for _, p := range samples[:4] {
+		if !exists(filepath.Join(dir, p+periodSamplesSuffix)) {
+			t.Errorf("samples %s 在最近 4 个周期内，必须保留", p)
+		}
+	}
+	for _, p := range samples[4:] {
+		if exists(filepath.Join(dir, p+periodSamplesSuffix)) {
+			t.Errorf("samples %s 超出最近 4 个周期且超 7 天，应回收", p)
+		}
+	}
+	// 当前与上一周期文件即使 mtime 很旧也不允许删（保护的是「刚关闭的边界」）。
+	current := periodID(now)
+	prev := periodID(now.Add(-7 * 24 * time.Hour))
+	writeAt(t, filepath.Join(dir, current+periodMetricsSuffix), 30*testDay, now, "当前")
+	writeAt(t, filepath.Join(dir, prev+periodSamplesSuffix), 30*testDay, now, "上一周期")
+	got, err = sweepRetentionFiles(root, now, sweepCfg(), false, true)
+	if err != nil {
+		t.Fatalf("sweepRetentionFiles(边界): %v", err)
+	}
+	if !exists(filepath.Join(dir, current+periodMetricsSuffix)) ||
+		!exists(filepath.Join(dir, prev+periodSamplesSuffix)) {
+		t.Error("当前/上一周期文件不得被计数规则删除")
 	}
 }
 

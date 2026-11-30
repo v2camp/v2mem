@@ -1,7 +1,7 @@
 package main
 
-// 积压触发是自动链路里最容易失控的一处：判定跑多了就烧钱，跑少了积压还在。
-// 所以两条判据（阈值、冷却）都单独测；开关三态（缺省开 / 显式关 / env 覆盖）也要分别钉住。
+// 积压触发是自动链路里最容易失控的一处：判定跑多了就烧钱，跑少了候选会在 7 天保留期内被清掉。
+// 所以两条判据（年龄门、冷却）都单独测；开关三态（缺省开 / 显式关 / env 覆盖）也要分别钉住。
 
 import (
 	"errors"
@@ -21,20 +21,43 @@ func TestShouldSpawnJudge(t *testing.T) {
 	const day = 24 * time.Hour
 	now := int64(1_700_000_000)
 	cases := []struct {
-		name    string
-		pending int
-		last    int64
-		want    bool
+		name      string
+		oldestAge int64
+		last      int64
+		want      bool
 	}{
-		{"低于阈值", 19, 0, false},
-		{"刚到阈值且从未跑过", 20, 0, true},
-		{"超阈值但在冷却内", 50, now - 3600, false},
-		{"超阈值且过冷却", 50, now - int64(day.Seconds()), true},
-		{"阈值内即便过了冷却也不发", 5, now - int64(day.Seconds())*7, false},
+		{"最老 25h 且从未跑过", 25 * 3600, 0, true},
+		{"最老 23h 未到年龄门", 23 * 3600, 0, false},
+		{"年龄够但在冷却内", 25 * 3600, now - 3600, false},
+		{"年龄够且过冷却", 25 * 3600, now - int64(day.Seconds()), true},
+		{"没有未判定 pending", 0, 0, false},
+		{"没有 pending 时即便过了冷却也不发", 0, now - int64(day.Seconds())*7, false},
 	}
 	for _, c := range cases {
-		if got := shouldSpawnJudge(c.pending, c.last, now, 20, day); got != c.want {
-			t.Errorf("%s: shouldSpawnJudge(%d, %d) = %v, want %v", c.name, c.pending, c.last, got, c.want)
+		if got := shouldSpawnJudge(c.oldestAge, c.last, now, day, day); got != c.want {
+			t.Errorf("%s: shouldSpawnJudge(%d, %d) = %v, want %v", c.name, c.oldestAge, c.last, got, c.want)
+		}
+	}
+}
+
+// 触发年龄可由 MEM_JUDGE_TRIGGER_AGE 覆盖；非法、非正值一律回默认，
+// 免得一次手误把自动判定变成每轮都跑。
+func TestJudgeTriggerAge(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+		want time.Duration
+	}{
+		{"缺省", "", judgeDefaultTriggerAge},
+		{"合法覆盖", "6h", 6 * time.Hour},
+		{"非法值回默认", "不是时长", judgeDefaultTriggerAge},
+		{"零值回默认", "0s", judgeDefaultTriggerAge},
+		{"负值回默认", "-1h", judgeDefaultTriggerAge},
+	}
+	for _, c := range cases {
+		t.Setenv("MEM_JUDGE_TRIGGER_AGE", c.env)
+		if got := judgeTriggerAge(); got != c.want {
+			t.Errorf("%s: judgeTriggerAge() = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -52,7 +75,15 @@ func TestJudgeStateRoundTrip(t *testing.T) {
 	}
 }
 
+// seedPending 造 n 条未判定 pending，并把 created_at 拨到 25h 前：
+// 触发口径是「最老 pending 年龄 ≥ 1 天」，刚插入的候选再多也不该触发。
 func seedPending(t *testing.T, st *store.Store, n int) {
+	t.Helper()
+	seedPendingAt(t, st, n, time.Now().Add(-25*time.Hour).Unix())
+}
+
+// seedPendingAt 造 n 条指定 created_at 的未判定 pending。
+func seedPendingAt(t *testing.T, st *store.Store, n int, createdAt int64) {
 	t.Helper()
 	for i := 0; i < n; i++ {
 		if _, err := st.InsertCandidate(store.CandidateInput{
@@ -62,6 +93,10 @@ func seedPending(t *testing.T, st *store.Store, n int) {
 		}); err != nil {
 			t.Fatalf("InsertCandidate: %v", err)
 		}
+	}
+	if _, err := st.DB().Exec(
+		`UPDATE candidates SET created_at = ? WHERE session_id = ?`, createdAt, "s-trigger"); err != nil {
+		t.Fatalf("回拨 created_at: %v", err)
 	}
 }
 
@@ -87,7 +122,7 @@ func TestMaybeSpawnJudgeOffByDefault(t *testing.T) {
 	}
 }
 
-// 开了之后：够阈值发一次，冷却内不发第二次；拉起参数里不得有任何改库开关。
+// 开了之后：年龄门满足发一次，冷却内不发第二次；拉起参数里不得有任何改库开关。
 func TestMaybeSpawnJudgeFiresOncePerCooldown(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MEM_JUDGE_SPAWN", "1")
@@ -115,7 +150,86 @@ func TestMaybeSpawnJudgeFiresOncePerCooldown(t *testing.T) {
 		t.Fatalf("冷却内应只发一次，calls=%d", calls)
 	}
 	if gotLimit != 20 {
-		t.Errorf("应以阈值条数拉起，got limit=%d", gotLimit)
+		t.Errorf("应以单批上限拉起，got limit=%d", gotLimit)
+	}
+}
+
+// 低量工程：只有 2 条未判定 pending，但最老已经 25h，就该拉起——
+// 旧口径要等 20 条，这类工程在 7 天保留期内永远等不到。
+func TestMaybeSpawnJudgeFiresOnOldestAgeWithFewPending(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MEM_JUDGE_SPAWN", "1")
+	db := filepath.Join(t.TempDir(), "mem.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	seedPending(t, st, 2)
+	st.Close()
+
+	called := 0
+	startJudgeProc = func(string, int) error { called++; return nil }
+	t.Cleanup(func() { startJudgeProc = defaultStartJudge })
+
+	maybeSpawnJudge(db, harness.EventStop)
+	if called != 1 {
+		t.Fatalf("最老 pending 满 1 天就应拉起，called=%d", called)
+	}
+}
+
+// 年龄门优先于条数：只要最老的还不够老，候选再多也不提前触发；
+// 旧口径的「20 条」不再单独构成触发条件。
+func TestMaybeSpawnJudgeIgnoresCountAlone(t *testing.T) {
+	cases := []struct {
+		name string
+		n    int
+		age  time.Duration
+	}{
+		{"20 条但都是新的", 20, time.Minute},
+		{"100 条但最老 23h", 100, 23 * time.Hour},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("MEM_JUDGE_SPAWN", "1")
+			db := filepath.Join(t.TempDir(), "mem.db")
+			st, err := store.Open(db)
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			seedPendingAt(t, st, c.n, time.Now().Add(-c.age).Unix())
+			st.Close()
+
+			called := 0
+			startJudgeProc = func(string, int) error { called++; return nil }
+			t.Cleanup(func() { startJudgeProc = defaultStartJudge })
+
+			maybeSpawnJudge(db, harness.EventStop)
+			if called != 0 {
+				t.Fatalf("未到年龄门不应拉起，called=%d", called)
+			}
+		})
+	}
+}
+
+// 空库不拉起：没有未判定 pending 时年龄为 0，不该白烧一次模型调用。
+func TestMaybeSpawnJudgeNoPending(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MEM_JUDGE_SPAWN", "1")
+	db := filepath.Join(t.TempDir(), "mem.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	st.Close()
+
+	called := 0
+	startJudgeProc = func(string, int) error { called++; return nil }
+	t.Cleanup(func() { startJudgeProc = defaultStartJudge })
+
+	maybeSpawnJudge(db, harness.EventStop)
+	if called != 0 {
+		t.Fatalf("无 pending 不应拉起，called=%d", called)
 	}
 }
 

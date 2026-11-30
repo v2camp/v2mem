@@ -29,8 +29,9 @@
 # bundles_isolated）合成「维护可见性」判级：有积压不等于有故障，但积压 + 24h 没成功
 # 维护、或有隔离，就需要人跑 mem maintain --catch-up。巡检只报不执行。
 # R17 只读同一份 stats --json 的 backlog（evidence_backlog_sources /
-# oldest_unconsumed_evidence_age_seconds）判证据准入 SLA：15 天来自设计文档，
-# 休眠期豁免故不设 FAIL；处置命令只写进 detail，不调用。不新增 sqlite / CLI。
+# oldest_unconsumed_evidence_age_seconds）判证据准入 SLA：3 天 WARN / 7 天 FAIL，
+# 与 7 天中间数据保留对齐；休眠期豁免写进 detail；处置命令只写进 detail，不调用。
+# 不新增 sqlite / CLI。
 # 判据定义以 docs/ops-watch.md §3 为准。
 # 退出码: 0=无 FAIL  1=有 FAIL
 
@@ -236,6 +237,26 @@ fi
 A_DISTILL=${A_DISTILL:-0}; A_DISTILL_RULES=${A_DISTILL_RULES:-0}
 A_DISTILL_FAIL=${A_DISTILL_FAIL:-0}; A_DISTILL_EMPTY=${A_DISTILL_EMPTY:-0}
 A_DECIDE_A=${A_DECIDE_A:-0}; A_DECIDE_R=${A_DECIDE_R:-0}
+
+# R12 库侧对账（只读）：当前自动写侧入口是 SessionStart 拉起的
+# `mem maintain --stage=proposal --max-bundles 20`（cmd/mem/distill_hook.go），
+# 它写 distill_runs 但不产 audit 的 event=distill —— 审计侧为 0 不等于链路停摆。
+# 这里只给 detail 补 run 分类计数：判级以 `mem eval distill --json` 的权威源为准
+# （见下方 R12 权威源段），旧二进制不可用时才降级读审计；三档与阈值一律不变。
+R12_RUNS=0; R12_RUN_OK=0; R12_RUN_NOOP=0; R12_RUN_FAIL=0
+if command -v sqlite3 >/dev/null 2>&1 && [ -f "$V2MEM_DIR/mem.db" ]; then
+  R12_STAT=$(sqlite3 -tabs "file:$V2MEM_DIR/mem.db?mode=ro" \
+    "SELECT count(*),
+            coalesce(sum(CASE WHEN status='ok' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN status='noop' THEN 1 ELSE 0 END),0),
+            coalesce(sum(CASE WHEN status IN ('fail','invalid','partial','quarantined') THEN 1 ELSE 0 END),0)
+     FROM distill_runs WHERE started_at >= $CUTOFF;" 2>/dev/null)
+  if [ -n "${R12_STAT:-}" ]; then
+    IFS=$'\t' read -r R12_RUNS R12_RUN_OK R12_RUN_NOOP R12_RUN_FAIL <<< "$R12_STAT"
+  fi
+fi
+R12_RUNS=${R12_RUNS:-0}; R12_RUN_OK=${R12_RUN_OK:-0}
+R12_RUN_NOOP=${R12_RUN_NOOP:-0}; R12_RUN_FAIL=${R12_RUN_FAIL:-0}
 
 # R13 注入体量单独采集：同样用 TSV 后 read 拆列，不往上面的 eval 插值里再嵌字面量。
 # 三列 = 最大值 / 带字段的样本数 / 读侧记录总数（不论有没有字段）。
@@ -485,17 +506,20 @@ else
 fi
 
 # R8 候选积压 / R9 载荷残留：统一从 review ls --state all --json 采集，避免文本行数口径。
-# 按 project 分组，窗口值取各工程计数的**最大值**（阈值 5/15 不变）：
-# 跨工程候选不相加——别的项目候选留给它们自己的会话就近裁决，
-# 全局累加会把合法产物误诊成脏数据。见 docs/ops-watch.md §3 R8 / design-write-governance.md §12。
+# 判级口径（2026-11-30 起）：以「**每工程最老可裁决 pending 的年龄**」为主——
+# 7 天中间数据保留生效后，候选的威胁不是「多」而是「老到下一次周期关闭就被清掉」。
+# PASS ≤3 天 / WARN >3 天 / FAIL >6 天；候选条数只作标题/detail，不再单独判级。
+# 仍按 project 分组、跨工程不相加，取各工程最老年龄的最大值——
+# 别的项目候选留给它们自己的会话就近裁决，全局累加会把合法产物误诊成脏数据。
+# 见 docs/ops-watch.md §3 R8 / design-write-governance.md §12。
 #
-# 口径（2026-11-20 起）：R8 数的是「**现行准入判据下仍可裁决**的待处理数」，
+# 计量对象（2026-11-20 起）：R8 只数「**现行准入判据下仍可裁决**的 pending」，
 # 不是 pending 行数。原因：助手准入判据 2026-11-17 才落到写侧，此前入库的行按定义
 # 都没过这道门，于是 pending 里混着大量过程叙述（一台 cron 的进度汇报就有 17 条）。
-# 把这批算进「待办」，R8 会长期 FAIL 且处置不可执行——它不是没人裁决，是不可裁决。
+# 把这批算进「待办」，R8 会长期告警且处置不可执行——它不是没人裁决，是不可裁决。
 # 判据只约束新行、不能追认旧行，所以在读侧重算一遍：reviewable 由 internal/distill.Reviewable
 # 统一给每条打标（与写侧同一套规则，不在脚本里另写正则）。
-# 旧行不删不改，`mem review ls --state pending` 照常可见，并按 R15 的 TTL 自然过期；
+# 旧行不删不改，`mem review ls --state pending` 照常可见，并按 R15 的年龄判据进入保留窗口；
 # 不可裁决的条数单独在 detail 里报出来，不做静默丢弃。
 CAND_JSON=$( "$MEM_BIN" review ls --state all --json --limit 100000 -db "$V2MEM_DIR/mem.db" 2>/dev/null )
 if printf '%s' "$CAND_JSON" | jq -e '.states.pending | type == "array"' >/dev/null 2>&1; then
@@ -513,17 +537,34 @@ CAND_REV=$(printf '%s' "$CAND_REVIEWABLE" | jq -r 'length' 2>/dev/null || echo 0
 CAND_REV=${CAND_REV:-0}
 CAND_EXHAUST=$(( CAND - CAND_REV ))
 [ "$CAND_EXHAUST" -lt 0 ] && CAND_EXHAUST=0
-CAND_MAX=$(printf '%s' "$CAND_REVIEWABLE" | jq -r '[group_by(.project)[] | length] | max // 0' 2>/dev/null || echo 0)
-CAND_MAX=${CAND_MAX:-0}
+# 每工程：可裁决议条数 + 最老年龄。年龄按秒算、显示按天（floor），避免 3 天边界被取整抹平。
 # detail 以 | 分隔 RESULTS，且会被拼进 JSON：项目名里的 | 与 " 一律替换掉。
-CAND_GROUPS=$(printf '%s' "$CAND_REVIEWABLE" | jq -r '
-  group_by(.project) | map({p:(.[0].project // ""), n:length}) | sort_by(-.n)
-  | map((if .p == "" then "(全局)" else .p end) + "=" + (.n|tostring))
+CAND_GROUPS=$(printf '%s' "$CAND_REVIEWABLE" | jq -r --argjson now "$NOW" '
+  group_by(.project)
+  | map({p:(.[0].project // ""), n:length,
+         age:([ .[] | select((.created_at // 0) > 0) | ($now - .created_at) ]
+              | if length > 0 then max else null end)})
+  | sort_by(-.n)
+  | map((if .p == "" then "(全局)" else .p end) + "=" + (.n|tostring)
+        + (if .age == null then "(年龄不可读)" else "(最老 \(.age / 86400 | floor) 天)" end))
   | join(", ") | gsub("[\"|]"; "/")' 2>/dev/null || echo '')
+CAND_AGE_S=$(printf '%s' "$CAND_REVIEWABLE" | jq -r --argjson now "$NOW" '
+  [ .[] | select((.created_at // 0) > 0) | ($now - .created_at) ]
+  | if length > 0 then max else -1 end' 2>/dev/null || echo -1)
+case "$CAND_AGE_S" in ''|*[!0-9-]*) CAND_AGE_S=-1 ;; esac
+if [ "$CAND_AGE_S" -lt 0 ]; then
+  CAND_AGE_TXT="年龄不可读"
+elif [ "$CAND_AGE_S" -lt 86400 ]; then
+  CAND_AGE_TXT="今日"
+else
+  CAND_AGE_TXT="$(( CAND_AGE_S / 86400 )) 天"
+fi
+R8_WARN_AGE_S=$(( 3 * 86400 ))
+R8_FAIL_AGE_S=$(( 6 * 86400 ))
 # 不可裁决的按工程报数，避免「总量降了但不知降在哪」。
 CAND_EXHAUST_TXT=""
 if [ "$CAND_EXHAUST" -gt 0 ]; then
-  CAND_EXHAUST_TXT="；另有 ${CAND_EXHAUST} 条按现行准入判据不可裁决（过程叙述/助手偏好，不计入积压，随 R15 TTL 过期）"
+  CAND_EXHAUST_TXT="；另有 ${CAND_EXHAUST} 条按现行准入判据不可裁决（过程叙述/助手偏好，不计入积压，随 R15 年龄判据进入保留窗口）"
 fi
 # 越线时直接给出「最积压工程的前 3 条」，省掉裁决前的一次 review ls。
 # 只给 id 前半段 + 正文前 40 字：够认出是哪件事，又不把 detail 撑长。
@@ -533,17 +574,20 @@ CAND_TODO=$(printf '%s' "$CAND_REVIEWABLE" | jq -r '
   | map(((.id // "")[0:8]) + ":" + (((.content // "")[0:40]) | gsub("[\\n\"|*#]"; "/")))
   | join(" / ")' 2>/dev/null || echo '')
 
-# 标题同时报两个数：总数（CAND_REV）与判级依据（单工程最大值 CAND_MAX）。
-# 只报 CAND_MAX 时，5 条分散在 3 个工程的窗口会显示「候选待处理 2」，
-# 与 detail 里列出的 5 条自相矛盾（2026-11-23 实测：Claw=2, Code=2, buddy=1 → 标题 2）。
+# 标题同时报两个数：可裁决议总数（CAND_REV）与判级依据（最老年龄）。
+# 只报年龄会让「5 条散在 3 个工程」看不出积压面，故总数与按工程条数都留在标题/detail。
 if [ "$CAND_READ_FAIL" -eq 1 ]; then
   add R8 WARN "候选读取失败" "review ls --state all --json 不可解析；按 WARN 观察，勿据此判 PASS"
-elif [ "$CAND_MAX" -le 5 ]; then
-  add R8 PASS "候选待处理 ${CAND_REV} 条（最大单工程 ${CAND_MAX}）" "隔离区未积压；按工程：${CAND_GROUPS:-无}${CAND_EXHAUST_TXT}"
-elif [ "$CAND_MAX" -le 15 ]; then
-  add R8 WARN "候选积压 ${CAND_REV} 条（最大单工程 ${CAND_MAX}）" "按工程：${CAND_GROUPS}；在对应工程会话内用 MCP review_ls / review_withdraw 就近处置（必要时 mem accept / reject）${CAND_EXHAUST_TXT}${CAND_TODO:+；可先裁决：$CAND_TODO}"
+elif [ "$CAND_REV" -eq 0 ]; then
+  add R8 PASS "候选无待处理" "隔离区无可裁决 pending${CAND_EXHAUST_TXT}"
+elif [ "$CAND_AGE_S" -lt 0 ]; then
+  add R8 WARN "候选年龄不可读" "可裁决 pending ${CAND_REV} 条，但 created_at 均不可读；按 WARN 观察，勿据此判 PASS${CAND_EXHAUST_TXT}"
+elif [ "$CAND_AGE_S" -le "$R8_WARN_AGE_S" ]; then
+  add R8 PASS "候选待处理 ${CAND_REV} 条（最老 ${CAND_AGE_TXT}）" "最老可裁决 pending 未超 3 天；按工程：${CAND_GROUPS:-无}${CAND_EXHAUST_TXT}"
+elif [ "$CAND_AGE_S" -le "$R8_FAIL_AGE_S" ]; then
+  add R8 WARN "候选积压 ${CAND_REV} 条（最老 ${CAND_AGE_TXT}）" "按工程：${CAND_GROUPS}；已超 3 天，7 天保留内不裁决会被周期关闭清掉；在对应工程会话内用 MCP review_ls / review_withdraw 就近处置（必要时 mem accept / reject）${CAND_EXHAUST_TXT}${CAND_TODO:+；可先裁决：$CAND_TODO}"
 else
-  add R8 FAIL "候选积压 ${CAND_REV} 条（最大单工程 ${CAND_MAX}）" "按工程：${CAND_GROUPS}；某工程长期未裁决，检索质量会受影响${CAND_EXHAUST_TXT}${CAND_TODO:+；可先裁决：$CAND_TODO}"
+  add R8 FAIL "候选积压 ${CAND_REV} 条（最老 ${CAND_AGE_TXT}）" "按工程：${CAND_GROUPS}；已超 6 天，临近 7 天保留线；按 §5 R8 就近裁决，或由人工执行 mem maintain --stage=close（先写样本再清理）${CAND_EXHAUST_TXT}${CAND_TODO:+；可先裁决：$CAND_TODO}"
 fi
 
 # R9 候选内容质量：结构化载荷残留不是原子事实，说明蒸馏输入未按准入过滤。
@@ -554,7 +598,7 @@ fi
 #     只有后一种形态，旧检测式判 PASS，属漏判——载荷残留正是 R9 要拦的东西。
 #
 # 新鲜度：R9 统计的是**全部 pending**，不按 created_at 切片（存量残留不清就一直计数）。
-# 只报条数会把 14 天前的存量说成「单窗口内产生」，把历史遗留误诊成「过滤刚失效」，
+# 只报条数会把很久前的存量说成「单窗口内产生」，把历史遗留误诊成「过滤刚失效」，
 # 诱导去改本来正常的准入逻辑。故把命中集拆成「窗口内新增 / 存量」两段报出来：
 # 窗口内新增 >0 才能断言过滤失效；全为存量时只说清理，不提过滤。
 NOISE_STAT=$(printf '%s' "$CAND_PENDING" | jq -r --argjson cut "$CUTOFF" --argjson now "$NOW" '
@@ -641,7 +685,7 @@ fi
 # 单轨后自动蒸馏都写 source=proposal，规则由链尾 executor 完成（provider=rules）；
 # 拆 rules / 其他是为了在「规则兜底是否真的在跑」与「是否误接 LLM」之间一眼分开。
 A_DISTILL_OTHER=$(( A_DISTILL - A_DISTILL_RULES ))
-D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（源 ${A_DISTILL_SOURCE} · rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R}"
+D12="观测 ${A_OBS} / 蒸馏 ${A_DISTILL}（源 ${A_DISTILL_SOURCE} · rules ${A_DISTILL_RULES} · 其他 ${A_DISTILL_OTHER}） / 合法空 ${A_DISTILL_EMPTY} / 失败 ${A_DISTILL_FAIL} / 裁决 accept ${A_DECIDE_A} reject ${A_DECIDE_R} / 库内 run ${R12_RUNS}（ok ${R12_RUN_OK} noop ${R12_RUN_NOOP} fail ${R12_RUN_FAIL}）"
 if [ -n "$ACT_VERDICT" ]; then D12="${D12}；结论: ${ACT_VERDICT}"; fi
 # 自动化率只作观察：by_actor 是 stats --json 的顶层对象（actor → 数量）。
 # 字段缺失（旧二进制）只写一行说明，不改变 R12 级别、不新增阈值。
@@ -659,7 +703,7 @@ if [ "$A_OBS" -eq 0 ]; then
 elif [ "$A_DISTILL_FAIL" -gt 3 ]; then
   add R12 FAIL "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；按 §5 R12 查 distill_runs 的 error 与 attempt，不要重跑 distill 掩盖"
 elif [ "$A_DISTILL" -eq 0 ]; then
-  add R12 WARN "自动蒸馏未推进" "${D12}；有观测但窗口内 0 条蒸馏运行账（源 ${A_DISTILL_SOURCE}）；按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸），确认是否是有意关闭"
+  add R12 WARN "自动蒸馏未推进" "${D12}；有观测但窗口内 0 条蒸馏运行账（源 ${A_DISTILL_SOURCE}）；审计侧 0 条 distill 不等于链路停摆——生产写侧 maintain --stage=proposal 只写库内 distill_runs、不产 audit distill，故判级以权威源为准（旧二进制不可用时才降级读审计）；按 §5 R12 核对 MEM_NO_AUTOMATION 总闸（S12 已退役 MEM_DISTILL_SPAWN / MEM_NO_DISTILL 散闸）与 startDistillProc 拉起失败"
 elif [ "$A_DISTILL_FAIL" -ge 1 ]; then
   add R12 WARN "蒸馏失败 ${A_DISTILL_FAIL} 次" "${D12}；查 distill_runs 的 error 与 evidence_bundles 是否 backlog"
 else
@@ -712,31 +756,42 @@ else
   add R14 WARN "归档 ${EV_MIB}MiB" "${EV_FILES} 个归档 / ${EV_MIB}MiB（主库 ${DB_MIB}MiB），超过 512MiB 水位；归档只增不减，按 §5 R14 裁决保留策略，勿删目录"
 fi
 
-# R15 候选 TTL：pending 超过 14 天仍未转 expired，说明过期机制从来没被跑过。
-# 为什么需要单独一条判据：GCCandidates 在代码里写死 14 天 TTL（`internal/store/candidates.go`），
-# 但唯一执行者是手工 `mem gc --candidates`。2026-11-17 实测本机 2 条 11-02 候选已超期
-# 14.8 天仍是 pending，crontab / LaunchAgents 均无调度——TTL 存在却形同虚设，
-# 后果是 pending 只增不减、R8 长期 FAIL，且这个失效是**静默的**（不报错，只是永远不生效）。
+# R15 候选年龄：pending 的最老年龄逼近 7 天中间数据保留线时报警。
+# 周期关闭（mem maintain --stage=close）会先写周期文件、再按 7 天清理候选；
+# 最老 pending 超过 6 天意味着「不处理就可能被清掉」，故判 FAIL。
+# 阈值与 R8 同源：PASS ≤3 天 / WARN >3 天 / FAIL >6 天。
 #
 # 自主边界（S3 收口）：巡检**只报不处置**。状态迁移与物理删除都归维护入口
-# （mem maintain）或人工——GCCandidates 还带一条「删 90 天以上 accepted 行」的 DELETE，
-# 不可逆，不能让「只读巡检」替人做这个决定。故这里不查 accepted、不调 gc，
-# 只在 detail 里给手工命令与执行前的静态复核提示（先复核 90 天前的已采纳行）。
-# 终态物理删除出口（S13）：mem gc --retention（默认关）负责 rejected 90 天 /
-# 完成 Bundle 30 天 / 孤立决策账的物理删，与 gc --candidates 的状态迁移是两条路；
-# TTL_DAYS=14 定值不漂移——R15 只管「过期机制有没有被跑」，不管物理删。
-TTL_DAYS=14
-TTL_ACCEPTED_DAYS=90
-STALE_PENDING=$(printf '%s' "$CAND_PENDING" | jq -r --argjson now "$NOW" --argjson ttl $(( TTL_DAYS * 86400 )) '
-  [ .[] | select(($now - (.created_at // 0)) > $ttl) ] | length' 2>/dev/null || echo 0)
-case "$STALE_PENDING" in ''|*[!0-9]*) STALE_PENDING=0 ;; esac
+# （mem maintain）或人工——候选的物理删不可逆，不能让「只读巡检」替人做这个决定。
+# 故这里不查 accepted、不调 gc，只在 detail 里给人工命令（先 --dry-run 可预演）。
+# 终态物理删除出口（S13）：mem gc --retention（默认关）仍与周期清理是两条路；
+# R15 只提示它，不执行。
+R15_WARN_DAYS=3
+R15_FAIL_DAYS=6
+R15_AGE_S=$(printf '%s' "$CAND_PENDING" | jq -r --argjson now "$NOW" '
+  [ .[] | select((.created_at // 0) > 0) | ($now - .created_at) ]
+  | if length > 0 then max else -1 end' 2>/dev/null || echo -1)
+case "$R15_AGE_S" in ''|*[!0-9-]*) R15_AGE_S=-1 ;; esac
+if [ "$R15_AGE_S" -lt 0 ]; then
+  R15_AGE_TXT="年龄不可读"
+elif [ "$R15_AGE_S" -lt 86400 ]; then
+  R15_AGE_TXT="今日"
+else
+  R15_AGE_TXT="$(( R15_AGE_S / 86400 )) 天"
+fi
 
 if [ "$CAND_READ_FAIL" -eq 1 ]; then
-  add R15 WARN "候选 TTL 未核查" "review ls --state all --json 不可解析；按 WARN 观察，勿据此判 PASS"
-elif [ "$STALE_PENDING" -eq 0 ]; then
-  add R15 PASS "候选 TTL 无超期" "无超过 ${TTL_DAYS} 天的 pending（与 GCCandidates 默认阈值同源）"
+  add R15 WARN "候选年龄未核查" "review ls --state all --json 不可解析；按 WARN 观察，勿据此判 PASS"
+elif [ "$CAND" -eq 0 ]; then
+  add R15 PASS "无 pending 候选" "无超过 ${R15_WARN_DAYS} 天的 pending（3 天 WARN / 6 天 FAIL，对齐 7 天中间数据保留）"
+elif [ "$R15_AGE_S" -lt 0 ]; then
+  add R15 WARN "候选年龄未核查" "pending ${CAND} 条但 created_at 均不可读；按 WARN 观察，勿据此判 PASS"
+elif [ "$R15_AGE_S" -le $(( R15_WARN_DAYS * 86400 )) ]; then
+  add R15 PASS "最老 pending ${R15_AGE_TXT}" "无超过 ${R15_WARN_DAYS} 天的 pending（3 天 WARN / 6 天 FAIL，对齐 7 天中间数据保留）"
+elif [ "$R15_AGE_S" -le $(( R15_FAIL_DAYS * 86400 )) ]; then
+  add R15 WARN "最老 pending ${R15_AGE_TXT}·只报不处置" "已超 ${R15_WARN_DAYS} 天；巡检只报不处置（只读），按 §5 执行 mem maintain --stage=close（先写周期文件再按 7 天清理，可先 --dry-run 预演）；终态物理删除另走 mem gc --retention（默认关）"
 else
-  add R15 WARN "候选超期 ${STALE_PENDING} 条·只报不处置" "已超 ${TTL_DAYS} 天仍 pending；巡检只报不处置（只读），按 §5 手工执行 mem gc --candidates；执行前先复核 ${TTL_ACCEPTED_DAYS} 天前的已采纳行（gc --candidates 会连带删除）；终态物理删除另走 mem gc --retention（rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账，默认关）"
+  add R15 FAIL "最老 pending ${R15_AGE_TXT}·只报不处置" "已超 ${R15_FAIL_DAYS} 天，临近 7 天保留线；巡检只报不处置（只读），按 §5 执行 mem maintain --stage=close（先写周期文件再按 7 天清理，可先 --dry-run 预演）；终态物理删除另走 mem gc --retention（默认关）"
 fi
 
 # R16 维护可见性：积压 + 最后成功维护 + 隔离量。
@@ -762,9 +817,11 @@ else
 fi
 
 # R17 证据准入 SLA：只读同一份 STATS_JSON 的 backlog，不新增 sqlite / CLI。
-# 15 天 = 1296000 秒，来自 docs/design-data-lifecycle.md §5 的处理 SLA；
-# 休眠期不计入承诺（同 §5），故与 R16 一样不设 FAIL。
-R17_MAX_AGE_S=$(( 15 * 86400 ))
+# 3 天 WARN / 7 天 FAIL（2026-11-30 起与 7 天中间数据保留对齐）：
+# 活跃期证据若拖到过滤窗口之外，会先被周期关闭清掉。
+# 休眠期（无会话/宿主退出/关机）不计入承诺，写进 detail；巡检只报不处置。
+R17_WARN_AGE_S=$(( 3 * 86400 ))
+R17_FAIL_AGE_S=$(( 7 * 86400 ))
 R17_SOURCES=0; R17_AGE=""; R17_READ_FAIL=$R16_READ_FAIL
 if [ "$R17_READ_FAIL" -eq 0 ]; then
   R17_SOURCES=$(printf '%s' "$STATS_JSON" | jq -r '.backlog.evidence_backlog_sources // 0' 2>/dev/null)
@@ -795,20 +852,22 @@ else
   add R16 PASS "维护正常（积压 ${R16_OPEN}）" "open_bundles ${R16_OPEN}，${R16_MAINT_TXT}，未超 ${R16_MAINTAIN_MAX_AGE_H}h${R17_HINT}"
 fi
 
-# R17 判级：无未消费源 / 最老 ≤ 15 天 → PASS；> 15 天 → WARN；不设 FAIL。
+# R17 判级：无未消费源或最老 ≤3 天 → PASS；>3 天 → WARN；>7 天 → FAIL。
 # backlog 或两个字段读不到时按 WARN 未核查（同 R16），绝不静默判 PASS。
-# 只读边界：mem maintain --catch-up 只写进 detail 给人执行，巡检不调用。
-R17_DETAIL="未消费源 ${R17_SOURCES} 个，最老未消费证据 ${R17_AGE_TXT}；SLA 15 天（1296000 秒，design-data-lifecycle.md §5），休眠期豁免故不设 FAIL；人工命令 mem maintain --catch-up（巡检只报，不执行）"
+# 只读边界：mem maintain --stage=close / --catch-up 只写进 detail 给人执行，巡检不调用。
+R17_DETAIL="未消费源 ${R17_SOURCES} 个，最老未消费证据 ${R17_AGE_TXT}；SLA 3 天（259200 秒）WARN / 7 天（604800 秒）FAIL，与 7 天中间数据保留对齐；休眠期（无会话/宿主退出/关机）不计入承诺，唤醒后追赶并可如实显示超期；人工命令 mem maintain --stage=close 或 mem maintain --catch-up（巡检只报，不执行）"
 if [ "$R17_READ_FAIL" -eq 1 ]; then
   add R17 WARN "证据准入 SLA 未核查" "证据准入 SLA 未核查：mem stats --json 无 backlog 对象（旧二进制或读取失败）；按 WARN 观察，勿据此判 PASS"
 elif [ "$R17_SOURCES" -eq 0 ]; then
   add R17 PASS "无未消费证据源" "${R17_DETAIL}"
 elif [ -z "$R17_AGE" ]; then
   add R17 WARN "证据准入 SLA 未核查" "证据准入 SLA 未核查：有未消费源但最老年龄不可读（旧二进制缺字段）；按 WARN 观察，勿据此判 PASS；${R17_DETAIL}"
-elif [ "$R17_AGE" -le "$R17_MAX_AGE_S" ]; then
+elif [ "$R17_AGE" -le "$R17_WARN_AGE_S" ]; then
   add R17 PASS "最老未消费证据 ${R17_AGE_TXT}" "${R17_DETAIL}"
+elif [ "$R17_AGE" -le "$R17_FAIL_AGE_S" ]; then
+  add R17 WARN "证据准入超 3 天" "${R17_DETAIL}；已超 3 天，按 §5 R17 由人工追账"
 else
-  add R17 WARN "证据准入超 SLA" "${R17_DETAIL}；已超 15 天，按 §5 R17 由人工追账"
+  add R17 FAIL "证据准入超 SLA" "${R17_DETAIL}；已超 7 天，临近 7 天中间数据保留线，按 §5 R17 由人工追账"
 fi
 
 # ---------- 输出 ----------

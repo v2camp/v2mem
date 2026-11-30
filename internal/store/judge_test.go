@@ -117,6 +117,44 @@ func TestCountPendingIgnoresDecided(t *testing.T) {
 	}
 }
 
+// 触发口径改为「最老的未判定 pending 有多老」：低量工程每天几条、累计永远到不了
+// 20 条，按条数触发只能等候选被 7 天保留清掉。这里钉住三件事：
+// 只算未判定、年龄取最老那条、未来时间夹到 0。
+func TestOldestUnjudgedPendingAge(t *testing.T) {
+	s := newTestStore(t)
+	now := int64(1_700_000_000)
+
+	if got, err := s.OldestUnjudgedPendingAge(now); err != nil || got != 0 {
+		t.Fatalf("空库应返回 0，got %d err=%v", got, err)
+	}
+
+	insert := func(id, content string, createdAt int64, verdict string) {
+		t.Helper()
+		if _, err := s.db.Exec(`INSERT INTO candidates
+			(id, session_id, project, kind, content, content_hash, status, source, created_at, judge_verdict)
+			VALUES (?, 's', 'p', 'fact', ?, ?, 'pending', 'distill', ?, ?)`,
+			id, content, HashOf(content), createdAt, verdict); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	insert("c-old", "最老未判定候选", now-25*3600, "")
+	insert("c-new", "较新的未判定候选", now-3600, "")
+	// 已判定但仍是 pending 的行不算积压：影子期不改 status，算进去年龄会一直停在旧值。
+	insert("c-judged", "已判定但仍 pending", now-72*3600, "reject")
+
+	got, err := s.OldestUnjudgedPendingAge(now)
+	if err != nil {
+		t.Fatalf("OldestUnjudgedPendingAge: %v", err)
+	}
+	if got != 25*3600 {
+		t.Fatalf("应取最老未判定的年龄 25h，got %d", got)
+	}
+	// now 早于 created_at 时夹到 0，不返回负数。
+	if got, err := s.OldestUnjudgedPendingAge(now - 48*3600); err != nil || got != 0 {
+		t.Fatalf("未来时间应夹到 0，got %d err=%v", got, err)
+	}
+}
+
 // 影子期不改 status：判定过的行必须从下一批里消失，否则每轮重判同一批、后面的永远轮不到。
 func TestListUnjudgedCandidatesSkipsJudged(t *testing.T) {
 	s := newTestStore(t)

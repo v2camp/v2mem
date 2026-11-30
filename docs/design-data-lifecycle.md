@@ -1,6 +1,6 @@
 # 数据动线与统一维护（design-data-lifecycle）
 
-> **定位**：回答「每一份存储从准入到准出的动线是什么、如何自动闭环、SLA 怎么定义」。
+> **定位**：回答「每一份存储从准入到准出的动线是什么、如何自动闭环、保留与超期怎么定义」。
 > **来源**：2026-11-24 全量数据审计（21 类表 + 持久化文件逐项矩阵）与 2026-11-25 产品边界裁决。
 > **读者**：实现者。本文件是 P0–P4 的实施依据，另一台机器照此开发。
 > **相关**：[`VALUE.md`](./VALUE.md)（红线）、[`design-write-governance.md`](./design-write-governance.md)
@@ -11,23 +11,21 @@
 
 ## 0. 裁决摘要与取代声明
 
-**已由所有者裁定的产品边界（2026-11-25，不再讨论）**：
+**已由所有者裁定的产品边界（2026-11-25，2026-11-28 增补周期产物）**：
 
 1. **人工门槛取消**：候选由模型基于**可配置提示词**自动处理，产出的记忆由人工**后审核**
    （确认 / 修正 / 撤回），人工根据错误样例迭代提示词。不是事前授权，是事后治理。
 2. **休眠 / 关机期间不承诺处理时限**，不为此保留外部调度。
 3. **持续故障**由人工修复后 `mem maintain --catch-up` 一键批量追账。
-4. **15 天是活动数据的处理 SLA**（活跃期持续处理、唤醒即追赶），不是物理删除期限。
-5. **LLM Judge 只做语义建议器**：调度、幂等、重试、GC、引用保护、提交与回滚由确定性维护系统负责。
+4. **7 天是中间数据的保留上限**：观测、候选、裁决账、读轨迹、证据归档、plans、backup 等
+   周期关闭成功后按 7 天回收；记忆内容与周期文件不适用。详见
+   [`design-period-artifacts.md`](./design-period-artifacts.md)。
+5. **LLM Judge 做语义裁决（accept / reject / unsure）**，但仍必须过提交矩阵；
+   调度、幂等、重试、GC、引用保护、提交与回滚由确定性维护系统负责。
 
-**取代声明**（下列条款与本文件冲突处以本文件为准；P0 落地第一步按 §10 同步修订原文）：
-
-| 被取代条款 | 去向 |
-|:---|:---|
-| `VALUE.md` §4 例外 (b) 影子期 ≥95%/样本 ≥200 才放行、(c) `--apply` 与回滚同批 | §6 后审核治理（回滚保留，形态变为按 `model@promptver` 撤回） |
-| `design-admission.md` §2「模型不能比矩阵更宽」、§3 影子期转正门槛 | §6 / §7 |
-| `design-write-governance.md` §12.2 修订注「不自动**授予**」 | §6（模型自动授予，后审核兜底） |
-| `internal/commit/policy.go` 的 `ActionHumanAccept` 语义（`manualKinds`、global/cross_project 一律人工） | §6.3 矩阵改造 |
+**取代声明**：`VALUE.md` §4 例外 (b)(c) 与 `design-admission.md` §2/§3 的影子期门槛由 §6 后审核治理取代；
+`design-write-governance.md` §12.2 的「不自动授予」改为「自动授予 + 后审核」；
+`internal/commit/policy.go` 的 `ActionHumanAccept` 语义由 §6.3 矩阵改造覆盖。P0 落地第一步按 §10 同步修订原文。
 
 **不变**：`VALUE.md` §4 例外 (a) 按版本隔离（升级为提示词版本归因，见 §6.2）；
 全部红线保留（钩子绝不阻断宿主、不做云服务/常驻进程、向量不进检索关键路径、L1 不接收细节、
@@ -55,8 +53,9 @@
 3. 发窗水位 = 已发放，Bundle 完成状态 = 已处理，两者语义分离但不再存在第二条旧规则消费链。
 4. 每源有界重试、退避、最大 attempt；超限进入**可回捞隔离区**。
    单个坏 Bundle、坏 spool 段或序号洞不得永久阻塞健康源。
-5. 15 天内必须**得到处置**（自动提交 / 自动拒绝 / 转 quarantine），不是必须采纳。
-   超期 pending 进可回捞待人工/隔离，**禁止把改状态伪装成已消费**（`expired` 不得充当消费水位）。
+5. **7 天内必须得到处置**（自动提交 / 自动拒绝 / 转 quarantine），不是必须采纳。
+   最老 pending 满 1 天即触发判定；超期 pending 进可回捞待人工/隔离，
+   **禁止把改状态伪装成已消费**（`expired` 不得充当消费水位）。
 
 ---
 
@@ -79,18 +78,15 @@ candidates: pending
   `ActionDefer` / `ActionConflict` 与 failed 路径保留。
 - 模型自动拒绝保留证据；判错可原路退回（候选仍在）。
 
-### 2.2 终态保留（P3 落地，GC 只清终态、只清过保留期）
+### 2.2 终态保留（周期关闭统一清理）
 
-| 终态 | 保留策略 | 出口 |
-|:---|:---|:---|
-| `rejected` | 带理由码与证据引用保留（拟 90 天），到期随候选 GC | 可回捞查询 |
-| `quarantined` | 不自动重放；人工确认修复后显式重新加入 | 人工 |
-| `failed` | 重试队列内有限退避；超限转 quarantined | 自动→人工 |
-| `withdrawn` | 保留模型原提案与撤回原因，供提示词改进统计 | 按版本统计 |
-| 完成 Bundle（ok/noop） | 有保留期后回收（现状 ok/noop 无删除——补出口） | 完成账 |
-| `commit_decisions` | 保留最近窗口 + 必要幂等键，分级回收（现状无 GC——补出口） | 幂等 |
-| `plans/*.jsonl` | 回滚凭证，与候选/决策账一致的回滚保留期 | 回滚 |
-| 最终记忆及其有效证据 | 按记忆生命周期保留；豁免 15 天 | 记忆 GC |
+中间数据（含 rejected / quarantined / failed / withdrawn 候选、完成 Bundle、`commit_decisions`、
+`plans/*.jsonl`）默认在周期关闭成功后按 **7 天**回收，不再各自定 30 / 90 天。
+`rejected` 的证据引用随候选回收，原文由快照段承载；`quarantined` / `withdrawn` 不再是
+「永不 GC」——它们先进入周期样本，样本写成功后才允许删除。
+
+最终记忆及其有效证据按记忆生命周期保留，不适用 7 天。完整 TTL 表、关闭顺序与样本来源见
+[`design-period-artifacts.md`](./design-period-artifacts.md)。
 
 ---
 
@@ -106,8 +102,10 @@ candidates: pending
 4. **最老优先**执行就绪 Bundle（规则或模型只是 executor）；
 5. 对候选走**确定性提交矩阵 + 模型自动裁决**（§6），自动提交合格项；
 6. 其余项进入明确终态：`rejected` / `failed`（重试）/ `quarantined`；
-7. 在完整引用保护（§8）下回收观测、归档与终态账本；
-8. 保存检查点；队列空则退出，未空但有预算则继续 drain。
+7. **周期关闭**（`--stage=close`）：写指标/样本 → 写关闭标记 → 无未关闭周期时才清理中间数据
+   （顺序与 TTL 见 [`design-period-artifacts.md`](./design-period-artifacts.md)）；
+8. 在完整引用保护（§8）下回收观测、归档与终态账本；
+9. 保存检查点；队列空则退出，未空但有预算则继续 drain。
 
 **两个模式**：
 
@@ -195,16 +193,19 @@ candidates: pending
 
 ---
 
-## 5. SLA 口径（正式定义）
+## 5. 保留与超期口径
 
 > **系统活跃且依赖可用时持续自动处理；休眠期（项目无会话、宿主退出、关机）不计入
 > 自动处理承诺，唤醒后自动从持久化水位恢复并追赶。**
 
-- 活跃期：证据从准入到准出持续闭环，非最终记忆数据不积压超过 15 天（处理 SLA）。
+- 活跃期：证据从准入到准出持续闭环，非最终记忆数据不积压超过 **7 天**（保留上限）。
+  最老 pending 满 1 天即拉起 judge，保证候选在被清理前得到 accept / reject / unsure。
 - 唤醒追赶：下次 Harness 唤醒时立即发现超期并 catch-up；**可以显示「已超期」**，
-  但不承诺在无人运行时消灭超期。休眠第 30 天打开项目，第 15 天的墙钟目标已错过——
+  但不承诺在无人运行时消灭超期。休眠第 30 天打开项目，第 7 天的墙钟目标已错过——
   如实展示，不宣称未超期。
-- 最终记忆（`memories` 及有效证据）豁免 15 天，按记忆生命周期保留。
+- 最终记忆（`memories` 及有效证据）与周期文件豁免 7 天，按各自保留期处理。
+
+完整口径见 [`design-period-artifacts.md`](./design-period-artifacts.md) §4。
 
 ---
 
@@ -274,41 +275,19 @@ candidates: pending
 - 直写治理口径一并明确：显式 `mem add`、MCP `add`、`ingest`/`import` 仍可直接写最终记忆
   （`source` 已区分）；直写默认视为人工已审核，不进复核摘要。
 
-> **S10a 已落地（schema v3 复核数据面）**：`memories.review_state` / `reviewed_at` /
-> `reviewed_by` 与候选的 `status_reason` / `judge_reason` / `attempt`、裁决账的
-> `model_tag` / `created_memory` 已由 `store.Open` 幂等补列迁移；`mem add` 等直写
-> 写入即标 `confirmed`，`SetMemoryReviewState` 收敛状态取值，`withdrawn` 经
-> `visibilityWhere` 退出 Search/List（行与证据保留，可 restore），`mem review ls`
-> 提供一屏四态只读视图（pending / summary / quarantined / failed）。
-> **`review_state` 回填只认可证明的直写来源**（白名单 `human|llm|ingest|harness-summary|bench|test`），
-> `distill-accept` 与空 `source` 的 legacy 行一律留未审核，不得把全库一律标 `confirmed`；
-> 回填只在补列那一次跑，不随每次 `Open` 重来。
-> 动作面（`review withdraw` / `restore` / 按 `model@promptver` 回滚）与 `model-auto`
-> 生产者留 S10b。
+> **S10a / S10b 已落地（复核数据面 + 动作面）**：`memories.review_state` / `reviewed_at` /
+> `reviewed_by` 与候选的 `status_reason` / `judge_reason` / `attempt`、裁决账的 `model_tag` /
+> `created_memory` 由 `store.Open` 幂等补列；直写（`mem add` / MCP / `ingest` / 白名单来源）
+> 写入即标 `confirmed`，`distill-accept` 与空 `source` 的 legacy 行留未审核。
+> 四动作 `mem review confirm|correct|withdraw|restore <memoryID>` 全部 `--json`；动作记
+> `commit_decisions`（`review_action`，actor=`human`），correct 的 before/after 进
+> `reason_codes_json`。`review rollback --model-tag` 只撤未被人审改的自动采纳记忆，
+> dry-run 零写、重跑幂等；`review stats` 按 tag 给 confirm/correct/withdraw 与 restore 数（只读）。
+> 复核摘要只含低置信、冲突、高影响确定性抽样，其余 model-auto 默认信任；G9/G12 回滚后仍全绿。
 
-> **S10b 已落地（复核动作面）**：
-> - **四动作** `mem review confirm|correct|withdraw|restore <memoryID>`（全部
->   `--json`、错误如实退出码 1，二级路由在 `cmd/mem/review.go` 内 switch）。
->   撤回恢复候选 `rejected` + `status_reason` 明确终态；每次动作记一条
->   `commit_decisions`（action=`review_action`，actor=`human`），correct 的
->   before/after（模型原提案与人工修订）进 `reason_codes_json`，不新增 schema 列；
->   正文变更同时重算 `content_hash` 与 `mem_sigs`，原始 hash 记入 `provenance.original_hash`。
-> - **按版本回滚** `mem review rollback --model-tag <model@promptver> [--dry-run]`：
->   只命中 `created_memory=1` 且该 tag 的决策；人工已确认/修正的跳过并报告，
->   已撤回计 already，其余撤回 + 候选回 rejected + 记一条 `reopen` 决策（保 G9
->   裁决闭环）；**只撤回不删行**；dry-run 零写入；重跑幂等。
-> - **标定统计** `mem review stats`：按 `model_tag` 分组给样本数与
->   confirm/correct/withdraw 率、误拒回捞（restore）数；阈值越线只提示 WARN，
->   不自动改提示词、不自动动作（严格只读）。
-> - **复核摘要真实口径**：count 与 list 从同一查询取（修 S10a 的 JOIN 口径
->   不一致，候选被 GC 后不再出现「计数 1、列表 0」）；摘要只含三类——低置信
->   理由码、冲突标记、高影响确定性抽样（`hash(memory_id)%10==0`，
->   global/cross_project/decision/preference/rule），其余 model-auto 产物默认信任。
-> - **eval flow G9/G12 在回滚后仍全绿**（`test/flow` R8 断言），不靠放宽 G 断言迁就实现。
+### 6.5 自动 reject、数据外发、跨设备同步
 
-### 6.5 shadow Judge 自动 reject、数据外发、跨设备同步
-
-三者**分别授权，不捆绑开启**：shadow Judge 自动 reject（可回捞，风险低）可单独开；
+三者**分别授权，不捆绑开启**：Judge 自动 reject（可回捞，风险低）可单独开；
 候选正文外发到远端模型已在 `VALUE.md` §4 例外边界内；**候选与裁决账的跨设备同步默认关**
 （先定冲突与归并语义再开）。已入库正文的语义提炼（`mem repair content`）与回滚归入后审核治理，见 [`design-content-enhance.md`](./design-content-enhance.md)。
 
@@ -335,7 +314,8 @@ CAS / 一输入一输出 / 上下文 / 标定 / 按 model-tag 回滚已补齐；
 **规则 executor 继续跑**——fact/task 照常自动提交，语义裁决待模型恢复后补判，
 failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换 key」一件事。
 
-默认 20 条阈值与 24 小时冷却是**触发节流**，不是处理 SLA 的替代。
+默认触发是**最老 pending 满 1 天** + 24 小时冷却；20 条只是单批上限，
+不再是触发阈值（低量工程按条数永远等不到，而中间数据只留 7 天）。
 
 ---
 
@@ -343,34 +323,30 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 
 ### 8.1 顺序铁律（P0）
 
-**生产回读证明 → 全量引用保护 → 破坏性 GC 前备份 → 才允许扩大自动物理 GC。**
+**生产回读证明 → 破坏性 GC 前备份 → 才允许扩大自动物理 GC；引用保护只剩一条红线。**
 
-1. **生产回读证明**：归档现状是「写入 + 删除能力存在，生产回读不完整」——
-   `ReadArchiveRecord`/`RefHealth` 只有测试在用。先补**生产级**按 `raw_ref` 读回 + 校验
-   `archive_hash` 的入口，证明能读回之前不扩大自动 GC。
-2. **全量引用保护**（GC 前必须检查的集合）：pending 候选、`candidate_evidence`、
-   未消费 Bundle、未 Bundle 化活跃序号范围、最终记忆、`memory_evidence.archive_hash`、
-   `plans/` 回滚凭证、（现状缺口）`edges` 对端指向 candidate 的孤边。
+1. **生产回读证明**（已实现）：每轮 GC 先对全部保留集逐段 `VerifyRef`，任一失败即整轮拒删；
+   `GCEvidenceBackup` 带备份 + manifest。
+2. **唯一红线 `memory_evidence.archive_hash`**：记忆原文由快照段承载（`memsnap:<memory_id>`
+   合成源，见 [`证据生命周期重构 v2`](./superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md)）。
+   观测、候选、Bundle、未发窗范围都**不再**保护归档：观测按 7 天 + 5 万条上限回收，
+   归档失去引用即成孤儿，随周期关闭的下一轮 `GCEvidence` 回收；`plans/` 回滚凭证与 `edges` 孤边仍按 §8.2 处理。
 3. **破坏性 GC 前备份**：`backup/` 统一保留代数/年龄，删除前确认新备份有效。
 
 ### 8.2 各类出口（P3）
 
-| 对象 | 改造 |
+| 对象 | 出口 |
 |:---|:---|
-| 观测 / 归档 | 单证据流后按引用图 GC；补活跃范围与 memory 引用保护 |
-| 完成 Bundle（ok/noop） | 有界保留后回收；`quarantined` 补生产入口；坏头有界重试 + 隔离 |
-| `commit_decisions` | 保留最近窗口 + 幂等键，分级回收 |
-| `read_traces` / items | 自动维护调用现有 GC，修正「活跃会话」判断；随父表统一保留 |
-| `spool/*.jsonl` | 按段隔离、坏行 dead-letter、完成状态持久化、公平调度（S6c 已落地：坏行/确定性坏段进 `spool/dead-letter`，`.drain-cursor` 轮转会话） |
-| 序号洞（`evidence_gaps`） | 遇缺失区间记洞并把 cursor 越过，同轮继续出窗；`mem distill --gaps` 只读出口，不可回捞（S6c 已落地） |
-| `spool/seg-*.tmp` | 安全恢复或年龄回收（现状不被 drain 匹配，无出口） |
-| `evidence/transcripts/*.cursor` | 30 天 + 完全消费后删除（transcript 已不存在或 `Size <= Offset`）；有未读余量/不可读时保留 |
-| 审计 `audit.jsonl` | 现有 5MiB 轮盘保留；**补 `.1–.3` 合并查询**（现状只查当前文件，历史断点）；轮转失败可观测 |
-| `spawn.log` | 复用有界日志策略（现状无轮转） |
-| `edges` | 接入 provenance/export 消费，或明确标记内部审计数据并设保留期 |
-| 同步 `mem.jsonl`/`audit.jsonl` | 声明为**最终记忆投影**（memories/tags/memory_evidence），不是备份；同步审计补有界合并/轮转 |
-| `.mem/reports`、`manifest.json` 等 | 开发工件保留策略，不混运行时记忆 |
-| Harness 安装配置（hooks.json、.bak、AGENTS 注入、MCP/sync approval 配置） | 配置型，不设 15 天 SLA；`.bak` 限代数、安装幂等、破坏性维护前有可恢复备份 |
+| 观测 / 归档 | 观测 7 天 + 5 万条上限；归档只由 `memory_evidence.archive_hash` 保护 |
+| 完成 Bundle（ok/noop） | 7 天后回收；`quarantined` 有生产入口；坏头有界重试 + 隔离 |
+| `commit_decisions` | 7 天回收（归因已前移到记忆 provenance，回滚不依赖它） |
+| `read_traces` / items | 随父表 7 天回收；活跃会话的注入去重轨迹受会话游标保护 |
+| `spool/*.jsonl` | 坏行/坏段进 `dead-letter`（7 天），`.drain-cursor` 轮转会话 |
+| 序号洞 / `seg-*.tmp` | 洞只读出口；半截 `.tmp` 24 小时回收 |
+| `evidence/transcripts/*.cursor` | 30 天 + 完全消费后删除；有未读余量/不可读时保留 |
+| 审计 / spawn 日志 | 5MiB 轮转；`.1–.3` 归档 7 天后回收 |
+| `edges` / 同步投影 / 开发工件 | 接入 provenance/export 或在各自生命周期内回收；`mem.jsonl` 是投影不是备份 |
+| Harness 安装配置 | 配置型，不设 7 天；`.bak` 限代数、安装幂等 |
 
 ---
 
@@ -378,13 +354,13 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 
 | 组 | 对象 | 现状问题 | 改造 |
 |:---|:---|:---|:---|
-| 证据链 | `observations` | 双消费者、双水位；GC 引用保护不足 | 单证据流；先保护再自动 GC |
+| 证据链 | `observations` | 双消费者、双水位；`obsRefGuard` 把表钉死 | 单证据流；删 `obsRefGuard`，按 7 天 + 5 万条回收 |
 | 证据链 | `evidence_sources`（55 源全部积压） | 无自动持续 drain | Proposal 独占消费进度；按源公平调度 |
-| 证据链 | `evidence_archives` | 生产回读不完整；活跃范围可能被 GC | §8.1 回读证明 + 引用保护 |
+| 证据链 | `evidence_archives` | 回读已实现；五类引用保护过宽 | 只钉 `memory_evidence.archive_hash`（§8.1） |
 | 证据链 | `evidence_bundles` | ok/noop 无删除；quarantined 无入口；坏头阻塞 | 有界重试、隔离、完成账回收、健康源继续 |
 | 证据链 | `evidence_bundle_items` | 出口被 Bundle 阻断 | 随完成 Bundle 保留期回收 |
-| 候选链 | `candidates` | 无自动 accept；rejected 永不删 | §6 自动裁决；终态保留 |
-| 候选链 | `candidate_evidence` | rejected 候选使其永存；观测 GC 不检查它 | 并入统一引用图 |
+| 候选链 | `candidates` | 无自动 accept；rejected 长期滞留 | §6 自动裁决；终态 7 天回收（先入样本） |
+| 候选链 | `candidate_evidence` | rejected 候选使其永存 | 随候选 7 天回收；不再保护归档 |
 | 候选链 | `commit_decisions` | 无 GC、无查询出口 | §8.2 |
 | 候选链 | `plans/*.jsonl` | 无保留期 | 与回滚保留期一致 |
 | 记忆链 | `memories` / `tags` / `fts_mem` / `mem_sigs` | 派生闭环完好 | 无需独立产线；显式直写口径见 §6.4 |
@@ -405,7 +381,7 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 **P0 — 防数据损失 + 权威同步**（没有这步，后面的自动化都在裸奔）：
 
 1. 生产级归档回读与校验入口（§8.1）；
-2. 全量引用保护（含 edges 对端、candidate_evidence、未消费范围）；
+2. 引用保护收敛到 `memory_evidence.archive_hash`（`edges` 对端仍防孤边）；
 3. 破坏性 GC 前备份；拆分 R15 的状态迁移与物理删除（归 maintain）；
 4. 巡检 / 维护分离：巡检正文零写子命令（S3 已删 `--no-gc`），写侧维护单独授权；
 5. 最老积压指标（§3 统一暴露）；
@@ -427,19 +403,11 @@ transcript cursor/同步审计/配置 .bak）；同步范围声明；轮转审�
 
 **P4 — Judge 扩权**（不作前置条件）：§7 前置项齐 + 标定与回滚验证后逐级开放。
 
-**落地同步修改清单**（P0.6）。文档侧三项**已在本设计提交内完成**（VALUE.md 例外、
-design-admission.md 取代声明、design-write-governance.md 再修订），代码与判据侧随开发落地：
-
-| 文件 | 修改 | 状态 |
-|:---|:---|:---|
-| `docs/VALUE.md` §4 例外 | (b)(c) 重写为后审核治理；(a) 补提示词版本归因 | ✅ 本提交 |
-| `docs/design-admission.md` 头部 | 取代声明；§2/§3 降级为标定工具 | ✅ 本提交 |
-| `docs/design-write-governance.md` §12.2 修订注 | 「不自动授予」→「自动授予 + 后审核」 | ✅ 本提交 |
-| `internal/commit/policy.go` | §6.3 矩阵改造（含 actor 与幂等键） | 开发时 |
-| `cmd/mem` / MCP 工具面 | §12 命令面收编（随 P2）；`batch`/`candidates`/`migrate` 已下线，`accept`/`reject` 等兼容保留待灰度后删除 | ✅ 本提交 |
-| 评测门禁 | §13 动线级 e2e（`eval flow` + U1–U8 + 逐跳 case，随各 P 阶段交付） | 开发时 |
-| `docs/ops-watch.md` + `scripts/watch-v2mem.sh` | 两处同改：R15 拆分只读化；R8 增未审核/最老年龄口径 | 开发时 |
-| `docs/design-harness.md` | detach 验证结论、无 SessionEnd 降级矩阵 | 开发时 |
+**落地同步修改**（P0.6）。文档侧三项已在本设计内完成：`VALUE.md` §4 例外改写为后审核治理、
+`design-admission.md` 头部取代声明、`design-write-governance.md` §12.2 修订注改为「自动授予 + 后审核」。
+代码与判据侧随开发落地：`internal/commit/policy.go` 的矩阵改造（含 actor 与幂等键）、
+命令面收编（`batch` / `candidates` / `migrate` 已下线）、动线级 e2e、`ops-watch` 与脚本两处同改、
+detach 存活性结论。
 
 ---
 
@@ -455,11 +423,8 @@ design-admission.md 取代声明、design-write-governance.md 再修订），代
    坏件进 quarantine。
 7. **护栏不回退**：hooks 只读护栏、`make cover-gate`（TOTAL ≥83%）、
    `make test-watch` 判据表↔脚本同步检查全绿。
-8. **SLA 语义**：模拟休眠 30 天后唤醒，如实显示超期并完成追赶；不出现「把改状态
-   伪装成已消费」的水位推进。
-9. **人工介入率**：审计 `actor` 统计「人工动作次数 / 自动处置次数 < 1%」；
-   验收场景：连续 30 天无人工干预，准入→准出全链路自动走完，需人工事件全部经
-   §3.1 触达面可见、无一靠主动巡检才发现。
+8. **保留语义**：模拟休眠 30 天后唤醒，如实显示超期并完成补关，不把改状态伪装成已消费。
+9. **人工介入率**：「人工动作次数 / 自动处置次数 < 1%」；连续 30 天无人工干预全链路走完，需人工事件全部可见。
 
 ---
 
@@ -474,8 +439,8 @@ design-admission.md 取代声明、design-write-governance.md 再修订），代
 
 | 命令 | 理由 | 去向 |
 |:---|:---|:---|
-| `batch`（--plan/--dry-run/--rollback/--reject-judged） | 「AI 出方案、人给授权」的批量清积压，是「没人点按钮」的补丁 | 归档+回滚机制内迁 `review --rollback`；`--reject-judged` 随影子判定退役 |
-| `accept` / `reject`（CLI + MCP） | 单条裁决按钮被模型裁决取代；人工唯一剩余否定动作是事后撤回 | `review withdraw`；误拒例外口 `review restore <id>`（rejected 回捞重推） |
+| `batch`（--plan/--dry-run/--rollback/--reject-judged） | 「AI 出方案、人给授权」的批量清积压，是「没人点按钮」的补丁 | 已下线；归档+回滚内迁 `review rollback` |
+| `accept` / `reject`（CLI + MCP） | 单条裁决按钮被模型裁决取代；人工唯一剩余否定动作是事后撤回 | `review withdraw`；误拒例外口 `review requeue <candidateID>`（rejected 回捞重判） |
 | `judge` 执行面 | 判跑内联 maintain，不再是「记得去跑」的命令 | 标定统计并入 `review stats`；`--apply` 已撤、永不恢复 |
 | `migrate` | 静态标记随旧库迁移完成退役 | — |
 
@@ -500,10 +465,8 @@ pending（模型没跑）+ 复核摘要（例外式）+ quarantined + failed。
 MCP：`candidates_ls`/`accept`/`reject`（3）→ `review_ls`/`review_withdraw`（2）
 + `maintain_wake`（§4 无钩子 Harness 兜底）。
 
-> **S12 已落地（MCP 面）**：`candidates_ls` / `accept` / `reject` 三件已删除；
-> `review_ls`（复用 `store.ListReviewQueue` 一屏四态）、`review_withdraw`
-> （复用 `store.ApplyMemoryReview` 单事务撤回）、`maintain_wake`（短命 `mem maintain`
-> 子进程，幂等）已上线，工具面维持 8 件（读写核心 5 + 复核 3）。
+> **S12 已落地（MCP 面）**：`candidates_ls` / `accept` / `reject` 已删除；`review_ls`、`review_withdraw`、
+> `maintain_wake` 上线，工具面维持 8 件（读写核心 5 + 复核 3）。
 
 ### 12.4 开关收敛
 
@@ -511,24 +474,20 @@ MCP：`candidates_ls`/`accept`/`reject`（3）→ `review_ls`/`review_withdraw`�
 双轨时代各链路各自的闸。收敛为 maintain 统一预算/冷却（落 `model.json`）
 + **唯一总闸** `MEM_NO_AUTOMATION=1`。开关越多，「自动化在不在跑」越难一句话回答。
 
-> **S12 已落地**：三个散闸的代码、测试、脚本、文档出现点已一次清干净；`MEM_JUDGE_SPAWN`
-> / `MEM_JUDGE_MIN_PENDING` / `MEM_JUDGE_COOLDOWN_H` 按 S12 切片口径**保留为配置**而非闸
-> （判定器的开/关/阈值/冷却，属 `model.json` 授权语义，见 design-admission §2.5）。
-> 退役后裸跑（无任何 env）行为与退役前逐项一致，由 automation_gate_test 锁定；
-> 退役开关的残留值一律被无视。
+> **S12 已落地**：三个散闸及测试/脚本/文档出现点已清干净；`MEM_JUDGE_SPAWN` /
+> `MEM_JUDGE_MIN_PENDING` / `MEM_JUDGE_COOLDOWN_H` 保留为配置（`model.json` 授权语义），
+> 裸跑行为由 `automation_gate_test` 锁定，残留值一律无视。
 
 ### 12.5 保留不动
 
 读写核心 `add`/`search`/`ls`/`touch`/`show`/`forget`/`feedback` · 一次性配置
 `init`/`setup`/`uninstall`/`harness`/`hook` · 诊断门禁 `audit`/`stats`/`eval`/
-`lexicon`/`asset`/`notes`/`ingest`/`budget` · 灾备同步 `export`/`import`/
-`import-transcript`/`sync` · `mcp`。
+`lexicon`/`asset`/`notes`/`ingest`/`budget` · 灾备同步 `export`/`import`/`import-transcript`/`sync` · `mcp`。
 
 ### 12.6 已知代价
 
-模型整体失效期间无单条人工放行口（修模型后 `--catch-up`）。若确需逃生口，
-`accept` 降级为 debug override（actor=human 记账）比保留全套按钮便宜——
-默认不做，需要时单独放行。收编随 P2 落地，§11.7 护栏断言同步改命令名。
+模型整体失效期间无单条人工放行口（修模型后 `--catch-up`）；若需逃生口，`accept` 降级为
+debug override（actor=human 记账）即可，默认不做。
 
 ---
 

@@ -14,7 +14,7 @@ import (
 	"github.com/v2camp/v2mem/internal/store"
 )
 
-// 积压触发：pending 到阈值就拉起一次判定，不等会话里的人想起来点按钮。
+// 年龄触发：最老的未判定 pending 达到触发年龄就拉起一次判定，不等条数堆到 20。
 //
 // 三条硬约束（都来自 VALUE.md §4）：
 //   - 不在读路径上：只挂 Stop / SessionEnd，绝不影响 PromptSubmit 的注入延迟。
@@ -26,11 +26,18 @@ import (
 //   - model.json 的 auto_spawn：三态。缺省=有可用模型配置就开（升级后默认启用），
 //     显式 false=用户明确拒绝，mode=off=关掉模型来源。
 //
-// P4 起默认启用：无需额外授权，但仍受 20 条 pending / 24h 冷却约束。
+// P4 起默认启用：无需额外授权，但仍受「最老 pending 年龄 / 24h 冷却」约束。
+//
+// 为什么不是「pending ≥20」：低量工程每天只产生几条，累计永远到不了 20 条，
+// 而中间数据只保留 7 天——按条数触发等于让候选还没被判定就被清掉。
+// 20 退化为单批上限（judge 一次最多判多少条），不再参与触发。
 
 const (
-	judgeDefaultMinPending = 20 // 低于 R8 的 FAIL 线（>15）留一点余量，避免刚 WARN 就烧一次调用
-	judgeDefaultCooldownH  = 24 // 一个会话可能 Stop 几十次，没有冷却就等于每轮都跑
+	// judgeDefaultMinPending 现在是单批上限（judgeArgs 的 --limit），不是触发阈值：
+	// 一次判定 20 条既能摊薄单条成本，又不会让一轮跑太久。
+	judgeDefaultMinPending = 20
+	judgeDefaultTriggerAge = 24 * time.Hour // 最老 pending 满 1 天就判，确保 7 天保留期内必定被判定
+	judgeDefaultCooldownH  = 24             // 一个会话可能 Stop 几十次，没有冷却就等于每轮都跑
 	judgeStateFile         = "judge-state.json"
 )
 
@@ -52,7 +59,7 @@ func judgeArgs(limit int) []string {
 	return []string{"judge", "--limit", strconv.Itoa(limit), "--apply-reject", "--apply-accept"}
 }
 
-// maybeSpawnJudge 在写侧事件末尾按阈值拉起判定。所有失败都静默（只写 stderr）。
+// maybeSpawnJudge 在写侧事件末尾按「最老 pending 年龄」拉起判定。所有失败都静默（只写 stderr）。
 func maybeSpawnJudge(db string, event harness.Event) {
 	// 事件判定必须最先：读路径连配置文件都不该读，守住「读路径零额外 I/O」。
 	if event != harness.EventStop && event != harness.EventSessionEnd {
@@ -65,10 +72,12 @@ func maybeSpawnJudge(db string, event harness.Event) {
 	if !judgeAutoSpawnEnabled() {
 		return
 	}
-	minPending := positiveEnvInt("MEM_JUDGE_MIN_PENDING")
-	if minPending <= 0 {
-		minPending = judgeDefaultMinPending
+	// 单批上限：仍可由旧环境变量调，但语义只剩 --limit，不再参与触发判断。
+	batch := positiveEnvInt("MEM_JUDGE_MIN_PENDING")
+	if batch <= 0 {
+		batch = judgeDefaultMinPending
 	}
+	triggerAge := judgeTriggerAge()
 	cooldown := time.Duration(judgeDefaultCooldownH) * time.Hour
 	if h := positiveEnvInt("MEM_JUDGE_COOLDOWN_H"); h > 0 {
 		cooldown = time.Duration(h) * time.Hour
@@ -79,15 +88,16 @@ func maybeSpawnJudge(db string, event harness.Event) {
 		fmt.Fprintln(os.Stderr, "v2mem hook: 判定触发打开库失败，已放过:", err)
 		return
 	}
-	pending, err := st.CountPending()
+	now := time.Now().Unix()
+	oldestAge, err := st.OldestUnjudgedPendingAge(now)
 	st.Close()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "v2mem hook: 判定触发读积压失败，已放过:", err)
+		fmt.Fprintln(os.Stderr, "v2mem hook: 判定触发读积压年龄失败，已放过:", err)
 		return
 	}
 	path := judgeStatePath()
 	last := readJudgeState(path)
-	if !shouldSpawnJudge(pending, last, time.Now().Unix(), minPending, cooldown) {
+	if !shouldSpawnJudge(oldestAge, last, now, triggerAge, cooldown) {
 		return
 	}
 	apply := strings.TrimSpace(os.Getenv("MEM_JUDGE_APPLY")) == "1"
@@ -99,7 +109,7 @@ func maybeSpawnJudge(db string, event harness.Event) {
 	// 拉起成功后才写冷却：spawn 失败（fork/exec/临时资源）不该占掉 24h 窗口，
 	// 否则一次瞬时失败会让积压整整一天无人处理。写状态失败仍只记 stderr：
 	// 宁可下次多跑一次，也不阻断写侧钩子。
-	if err := startJudgeProc(db, minPending); err != nil {
+	if err := startJudgeProc(db, batch); err != nil {
 		fmt.Fprintln(os.Stderr, "v2mem hook: 拉起 judge 失败，已放过:", err)
 		return
 	}
@@ -126,10 +136,27 @@ func judgeAutoSpawnEnabled() bool {
 	return cfg.AutoSpawnEnabled()
 }
 
+// judgeTriggerAge 返回自动触发的年龄门槛：默认 1 天，MEM_JUDGE_TRIGGER_AGE 可覆盖。
+//
+// 非法或 <=0 的覆盖值一律回默认：一次手误不该把自动判定变成「每轮都跑」。
+// 默认值远小于 7 天中间数据保留期，低量工程也能在候选被清理前拿到判定。
+func judgeTriggerAge() time.Duration {
+	v := strings.TrimSpace(os.Getenv("MEM_JUDGE_TRIGGER_AGE"))
+	if v == "" {
+		return judgeDefaultTriggerAge
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return judgeDefaultTriggerAge
+	}
+	return d
+}
+
 // shouldSpawnJudge 是触发判据本身，抽成纯函数才可测：
-// 阈值看积压条数，冷却看上次拉起时间。last==0 表示从未跑过，视为已过冷却。
-func shouldSpawnJudge(pending int, last, now int64, minPending int, cooldown time.Duration) bool {
-	if pending < minPending {
+// 年龄门看最老未判定 pending 的年龄，冷却看上次拉起时间。
+// last==0 表示从未跑过，视为已过冷却；oldestAge<=0 表示没有可判候选。
+func shouldSpawnJudge(oldestAge, last, now int64, triggerAge, cooldown time.Duration) bool {
+	if oldestAge <= 0 || oldestAge < int64(triggerAge.Seconds()) {
 		return false
 	}
 	if last <= 0 {

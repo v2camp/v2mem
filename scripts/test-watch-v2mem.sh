@@ -2,12 +2,12 @@
 set -euo pipefail
 # 回归：R3 越线文案与分段变量边界 / R8 候选积压 / R9 载荷残留 / R10 写侧延迟 /
 # R11 WAL 堆积 / R12 写侧自动决策链路（含 by_actor 只作 detail）/ R13 注入体量 /
-# R14 归档体量 / R15 候选 TTL / R16 维护可见性 / R17 证据准入 SLA
+# R14 归档体量 / R15 候选年龄 / R16 维护可见性 / R17 证据准入 SLA
 # 的分级边界，逐格对应 docs/ops-watch.md §3 判据表。
 # 用临时 V2MEM_DIR + mem stub，不触碰生产库；只断言 --json 输出的级别。
-# 重点守住四条口径：R8 按工程分组取最大值（跨工程不相加）、R10 只取 stop
-# （不与 obs-append 双计）、无样本记 INFO 而非 PASS、R12 判级只依赖 distill_runs
-# （eval activity 读不到时仍须独立判级）。R14 的口径是**落盘量**：样本必须实写
+# 重点守住四条口径：R8 按工程分组取最老年龄的最大值（跨工程不相加、条数不判级）、R10 只取 stop
+# （不与 obs-append 双计）、无样本记 INFO 而非 PASS、R12 判级只依赖 distill_runs 权威源
+# （eval distill 不可用时降级回审计，仍须独立判级）。R14 的口径是**落盘量**：样本必须实写
 # 到 evidence 目录（APFS 上 truncate 的稀疏文件 du 记 0），且只判字节不判条数。
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WATCH="$ROOT/scripts/watch-v2mem.sh"
@@ -285,19 +285,25 @@ assert_r7 r7_retry_ok           1 0 "$R7_OK_AUDIT" WARN '下次 SessionStart 会
 R7_OLD_AUDIT="$(printf '{"ts":%s,"event":"obs-append","mode":"spool-drain","count":0,"failed":2}\n' "$((NOW - 172800))")"
 assert_r7 r7_retry_out_window   1 0 "$R7_OLD_AUDIT" WARN '下次 SessionStart 会补写'
 
-# R8 边界：单工程 ≤5 PASS / 6–15 WARN / >15 FAIL（阈值未改，只是单位变成「单个工程」）。
-assert_case r8_pass_5          100 0 no "$(cand_json A 5)"  PASS PASS PASS PASS
-assert_case r8_warn_6          100 0 no "$(cand_json A 6)"  PASS PASS WARN PASS
-assert_case r8_warn_15         100 0 no "$(cand_json A 15)" PASS PASS WARN PASS
-assert_case r8_fail_16         100 0 no "$(cand_json A 16)" PASS PASS FAIL PASS
-# 核心回归：两个工程各 4 条（全局 8）不得按总数误判 WARN；窗口取最坏工程。
+# R8 边界（2026-11-30 起）：判级看「每工程最老可裁决 pending 年龄」，
+# PASS ≤3 天 / WARN >3 天 / FAIL >6 天；条数只作标题/detail，不再单独判级。
+# 留 60 秒余量：巡检脚本另取 date +%s，恰好卡在阈值上的样本会因秒级抖动越线。
+D3=$(( NOW - 3*86400 + 60 ))
+D4=$(( NOW - 4*86400 ))
+D6=$(( NOW - 6*86400 + 60 ))
+D7=$(( NOW - 7*86400 ))
+assert_case r8_age_3d          100 0 no "$(cand_json A 5 ok "$D3")" PASS PASS PASS PASS
+assert_case r8_age_4d          100 0 no "$(cand_json A 5 ok "$D4")" PASS PASS WARN PASS
+assert_case r8_age_6d          100 0 no "$(cand_json A 5 ok "$D6")" PASS PASS WARN PASS
+assert_case r8_age_7d          100 0 no "$(cand_json A 5 ok "$D7")" PASS PASS FAIL PASS
+# 核心回归：两个工程都新鲜时不得按条数（全局 8）误判；窗口取各工程最老年龄的最大值。
 assert_case r8_multi_no_sum    100 0 no "$(merge_json "$(cand_json A 4)" "$(cand_json B 4)")" PASS PASS PASS PASS
-assert_case r8_multi_worst     100 0 no "$(merge_json "$(cand_json A 16)" "$(cand_json B 2)")" PASS PASS FAIL PASS
+assert_case r8_multi_worst     100 0 no "$(merge_json "$(cand_json A 5 ok "$D7")" "$(cand_json B 2)")" PASS PASS FAIL PASS
 
 # R8 口径（2026-11-20 起）：只数 reviewable != false 的 pending，不可裁决的单独报数。
-# cand_json_triage <project> <可裁决数> <不可裁决数>
+# cand_json_triage <project> <可裁决数> <不可裁决数> [created_at]
 cand_json_triage() {
-  jq -nc --arg p "$1" --argjson r "$2" --argjson e "$3" --argjson ts "$NOW" '
+  jq -nc --arg p "$1" --argjson r "$2" --argjson e "$3" --argjson ts "${4:-$NOW}" '
     [range(0;$r) | {id:("r"+$p+(.|tostring)), project:$p, status:"pending",
                     content:"根因：建表前必须补幂等迁移", kind:"pitfall",
                     created_at:$ts, reviewable:true}]
@@ -326,13 +332,13 @@ assert_r8_triage() {
   printf 'ok  %-26s R8=%-4s\n' "$name" "$want"
 }
 
-# 18 条过程叙述 + 2 条可裁决：判级只看 2（PASS），但 18 必须仍在 detail 里报出来，
-# 否则「口径修正」就变成了静默丢弃。
+# 18 条过程叙述 + 2 条可裁决：判级只看可裁决的 2 条（均新鲜 → PASS），
+# 但 18 必须仍在 detail 里报出来，否则「口径修正」就变成了静默丢弃。
 assert_r8_triage r8_exhaust_excluded  "$(cand_json_triage A 2 18)"  PASS '另有 18 条'
-# 不可裁决不得掩盖真积压：16 条可裁决仍然 FAIL，不能因为总量里混了废气就降级。
-assert_r8_triage r8_exhaust_not_masking "$(cand_json_triage A 16 20)" FAIL '16'
-# 缺 reviewable 键（旧二进制 / 老夹具）按可裁决处理，行为与改口径前一致。
-assert_case r8_no_triage_key   100 0 no "$(cand_json A 6)" PASS PASS WARN PASS
+# 不可裁决不得掩盖真积压：16 条可裁决已 7 天（FAIL），不能因为总量里混了废气就降级。
+assert_r8_triage r8_exhaust_not_masking "$(cand_json_triage A 16 20 "$D7")" FAIL '16'
+# 缺 reviewable 键（旧二进制 / 老夹具）按可裁决处理；年龄新鲜仍判 PASS。
+assert_case r8_no_triage_key   100 0 no "$(cand_json A 6)" PASS PASS PASS PASS
 
 # R9 等价性：content 含 transcript 原始 JSON 载荷 → WARN（与旧版 grep 口径一致）。
 assert_case r9_noise_warn      100 0 no "$(cand_json A 1 '{"id":1,"type":"x"}')" PASS PASS PASS WARN
@@ -373,12 +379,13 @@ assert_r9_detail r9_mixed_counts_fresh \
 # >3 且全为存量：判 FAIL，但结论落在「先清理、再复查」，不诬指准入逻辑。
 assert_r9_detail r9_legacy_fail "$(cand_json A 4 'Shell {"command":"ls"}' "$OLD")" "全为存量（最早 14 天前），非本窗口新增"
 
-# ---------- R15 候选 TTL：只报不处置（巡检只读） ----------
-# 口径：pending 超 14 天 → WARN，detail 说明「只报不处置」并给手工命令与静态复核提示。
-# 断言的核心不是文案而是**行为**：stub 记完整 argv，写子命令（gc / maintain / accept /
-# reject / consolidate / import / ingest）一个都不许出现；除 watch-state.json 外无文件被写。
-STALE=$(( NOW - 15*86400 ))     # 越过 14 天阈值
-OLD_ACC=$(( NOW - 100*86400 ))  # 90 天前的已采纳行：只作静态提示，不查、不处置
+# ---------- R15 候选年龄：只报不处置（巡检只读） ----------
+# 口径（2026-11-30 起）：最老 pending ≤3 天 PASS / >3 天 WARN / >6 天 FAIL，
+# 对齐 7 天中间数据保留。断言核心不是文案而是**行为**：stub 记完整 argv，
+# 写子命令（gc / maintain / accept / reject / consolidate / import / ingest）一个都不许出现；
+# 除 watch-state.json 外无文件被写。
+STALE=$(( NOW - 7*86400 ))      # 越过 6 天 FAIL 线
+WARN_AGE=$(( NOW - 4*86400 ))   # 落在 3–6 天 WARN 区
 
 R15_FAILS=0
 r15_fail() { echo "FAIL $1: $2" >&2; R15_FAILS=$((R15_FAILS+1)); }
@@ -398,31 +405,41 @@ r15_run() {
   R15_ARGV="$(cat "$ARGV_LOG")"
 }
 
-# ① 有超期：WARN + 「只报不处置」+ S13 终态出口提示（mem gc --retention）。
-# S13 同步：物理删除出口与状态迁移是两条路，detail 必须同时给，否则值班人员
-# 只知道 gc --candidates，rejected/完成账的终态回收永远不被执行。
-r15_run r15_stale_warn_only "$(cand_json A 2 'ok' "$STALE")"
-if [ "$(r15_level)" != WARN ]; then
-  r15_fail r15_stale_warn_only "want=WARN got=$(r15_level)（$(r15_detail)）"
+# ① 超 6 天：FAIL + 「只报不处置」+ 主命令 mem maintain --stage=close + S13 终态出口提示。
+# 7 天保留下周期关闭会先写样本再清理，所以 close 是首选人工命令；
+# 终态物理删除仍是另一条路（mem gc --retention），detail 必须同时给。
+r15_run r15_stale_fail_only "$(cand_json A 2 'ok' "$STALE")"
+if [ "$(r15_level)" != FAIL ]; then
+  r15_fail r15_stale_fail_only "want=FAIL got=$(r15_level)（$(r15_detail)）"
 elif [[ "$(r15_detail)" != *"只报不处置"* ]]; then
-  r15_fail r15_stale_warn_only "detail 缺「只报不处置」，got: $(r15_detail)"
+  r15_fail r15_stale_fail_only "detail 缺「只报不处置」，got: $(r15_detail)"
+elif [[ "$(r15_detail)" != *"mem maintain --stage=close"* ]]; then
+  r15_fail r15_stale_fail_only "detail 缺主命令「mem maintain --stage=close」，got: $(r15_detail)"
 elif [[ "$(r15_detail)" != *"mem gc --retention"* ]]; then
-  r15_fail r15_stale_warn_only "detail 缺 S13 终态出口「mem gc --retention」，got: $(r15_detail)"
+  r15_fail r15_stale_fail_only "detail 缺 S13 终态出口「mem gc --retention」，got: $(r15_detail)"
 else
-  r15_ok r15_stale_warn_only
+  r15_ok r15_stale_fail_only
 fi
 
-# ② 无超期：PASS，且 detail 复述与 GCCandidates 同源的 14 天。
+# ② 3–6 天：WARN（不是 PASS，也不提前判 FAIL）。
+r15_run r15_warn_band "$(cand_json A 2 'ok' "$WARN_AGE")"
+if [ "$(r15_level)" != WARN ]; then
+  r15_fail r15_warn_band "want=WARN got=$(r15_level)（$(r15_detail)）"
+else
+  r15_ok r15_warn_band
+fi
+
+# ③ 新鲜：PASS，且 detail 复述 3 天 WARN 线。
 r15_run r15_no_stale "$(cand_json A 2)"
 if [ "$(r15_level)" != PASS ]; then
   r15_fail r15_no_stale "want=PASS got=$(r15_level)（$(r15_detail)）"
-elif [[ "$(r15_detail)" != *"无超过 14 天的 pending"* ]]; then
-  r15_fail r15_no_stale "detail 缺「无超过 14 天的 pending」，got: $(r15_detail)"
+elif [[ "$(r15_detail)" != *"无超过 3 天的 pending"* ]]; then
+  r15_fail r15_no_stale "detail 缺「无超过 3 天的 pending」，got: $(r15_detail)"
 else
   r15_ok r15_no_stale
 fi
 
-# ③ 写子命令全集为空：巡检不许调 gc / maintain / accept / reject / consolidate / import / ingest。
+# ④ 写子命令全集为空：巡检不许调 gc / maintain / accept / reject / consolidate / import / ingest。
 r15_run r15_argv_no_write "$(cand_json A 2 'ok' "$STALE")"
 WRITE_HITS="$(printf '%s\n' "$R15_ARGV" | awk 'NF {print $1}' \
   | grep -Ex 'gc|maintain|accept|reject|consolidate|import|ingest' || true)"
@@ -434,18 +451,17 @@ else
   r15_ok r15_argv_no_write
 fi
 
-# ④ 有 90 天前已采纳行：只在 detail 里静态提示「先复核」，不再多做一次 accepted 查询。
-r15_run r15_accepted_static \
-  "$(merge_json "$(cand_json A 2 'ok' "$STALE")" "$(cand_json B 1 'ok' "$OLD_ACC")")"
-if [[ "$(r15_detail)" != *"先复核 90 天前"* ]]; then
-  r15_fail r15_accepted_static "detail 缺「先复核 90 天前」静态提示，got: $(r15_detail)"
+# ⑤ detail 只给命令；巡检不额外查询 accepted（不替人判断连带删除）。
+r15_run r15_readonly_only "$(cand_json A 2 'ok' "$STALE")"
+if [[ "$(r15_detail)" != *"mem maintain --stage=close"* ]]; then
+  r15_fail r15_readonly_only "detail 缺「mem maintain --stage=close」，got: $(r15_detail)"
 elif printf '%s\n' "$R15_ARGV" | grep -q -- '--status accepted'; then
-  r15_fail r15_accepted_static "巡检仍额外查询 accepted（巡检不该替人判断连带删除）"
+  r15_fail r15_readonly_only "巡检仍额外查询 accepted（巡检不该替人判断连带删除）"
 else
-  r15_ok r15_accepted_static
+  r15_ok r15_readonly_only
 fi
 
-# ⑤ --no-gc 已删除：参数解析必须报未知参数（退出码以 main 实际行为为准，只要求非 0）。
+# ⑥ --no-gc 已删除：参数解析必须报未知参数（退出码以 main 实际行为为准，只要求非 0）。
 NOGC_ERR="$TMP/nogc.err"
 if bash "$WATCH" --no-gc >/dev/null 2>"$NOGC_ERR"; then
   r15_fail r15_no_gc_flag "已删除的 --no-gc 仍被接受（退出码 0）"
@@ -455,7 +471,7 @@ else
   N=$((N+1)); printf 'ok  %-26s --no-gc 被拒\n' r15_no_gc_flag
 fi
 
-# ⑥ 唯一写入是 watch-state.json：其余文件哈希前后必须完全一致。
+# ⑦ 唯一写入是 watch-state.json：其余文件哈希前后必须完全一致。
 r15_run r15_only_state_file "$(cand_json A 2 'ok' "$STALE")"
 if [ "$R15_BEFORE" != "$R15_AFTER" ]; then
   r15_fail r15_only_state_file "除 watch-state.json 外还有文件被写"
@@ -513,8 +529,8 @@ assert_r16 r16_isolated        "$(r16_stats 3 3600 2)"              WARN '隔离
 # backlog 不可读（旧二进制 / 非 JSON）→ WARN，不许静默判 PASS。
 assert_r16 r16_unreadable      'not-json'                           WARN '未核查'
 
-# ---------- R17 证据准入 SLA：15 天只读判级，不设 FAIL ----------
-# 数据只来自同一次 stats --json 的 backlog；WARN 的 detail 给人工命令但脚本不执行。
+# ---------- R17 证据准入 SLA：3 天 WARN / 7 天 FAIL，只读判级 ----------
+# 数据只来自同一次 stats --json 的 backlog；detail 给人工命令但脚本不执行。
 r17_stats() { # <sources> <oldest_age|空串=无读数>
   jq -nc --argjson s "$1" --arg a "$2" \
     '{size_bytes:0,
@@ -543,10 +559,14 @@ assert_r17() { # <名称> <stats_json> <want_level> [detail 子串]
 
 # 无未消费源 → PASS，即使年龄残留旧值也不判超期（分支顺序：先源数）。
 assert_r17 r17_no_source       "$(r17_stats 0 2000000)" PASS '未消费源 0 个，最老未消费证据 23 天 3 小时'
-# 恰好 15 天（1296000 秒）→ PASS（≤），detail 报天/小时与人工命令。
-assert_r17 r17_at_sla          "$(r17_stats 2 1296000)"  PASS '15 天 0 小时'
-# 15 天 + 1 秒 → WARN（不设 FAIL），detail 给 mem maintain --catch-up。
-assert_r17 r17_over_sla        "$(r17_stats 2 1296001)"  WARN 'mem maintain --catch-up'
+# 恰好 3 天（259200 秒）→ PASS（≤），detail 报天/小时与人工命令。
+assert_r17 r17_at_warn_line    "$(r17_stats 2 259200)"   PASS '3 天 0 小时'
+# 3 天 + 1 秒 → WARN，detail 给周期关闭与追账命令。
+assert_r17 r17_over_warn_line  "$(r17_stats 2 259201)"   WARN 'mem maintain --stage=close'
+# 恰好 7 天（604800 秒）→ 仍是 WARN（FAIL 线是 >7 天）。
+assert_r17 r17_at_fail_line    "$(r17_stats 2 604800)"   WARN 'mem maintain --stage=close'
+# 7 天 + 1 秒 → FAIL（临近 7 天中间数据保留线）。
+assert_r17 r17_over_fail_line  "$(r17_stats 2 604801)"   FAIL '已超 7 天'
 # 有源但年龄字段缺失 / backlog 不可读 → WARN 未核查，绝不静默判 PASS。
 assert_r17 r17_no_age          "$(r17_stats 2 '')"       WARN '未核查'
 assert_r17 r17_unreadable      'not-json'                WARN '未核查'
@@ -830,17 +850,19 @@ fi
 N=$((N+1))
 printf 'ok  %-26s R4=%-4s\n' "r4_accept_only" "$acc_lvl"
 
-# ---- R8：标题要同时报总数与判级依据 ----
-# 5 条 pending 散在 3 个工程（2/2/1）时，判级取最大单工程 2（PASS），
-# 但标题只写 2 会与 detail 列出的 5 条自相矛盾，读起来像「只有 2 条待办」。
+# ---- R8：标题要同时报总数与判级依据（最老年龄），detail 列每工程条数 ----
+# 5 条新鲜 pending 散在 3 个工程（2/2/1）时，判级看最老年龄（今日 → PASS），
+# 但标题仍要报总数 5，detail 要列每工程分布，否则读起来像「只有 2 条待办」。
 MIX_CANDS="$(merge_json "$(cand_json pa 2)" "$(merge_json "$(cand_json pb 2)" "$(cand_json pc 1)")")"
 MIX_DIR="$TMP/r8_title_mix"
 build_fixture "$MIX_DIR" none 0 no
 mix_out="$(run_watch "$MIX_DIR" "$MIX_CANDS")"
 mix_lvl="$(printf '%s' "$mix_out" | jq -r '.items[] | select(.id=="R8") | .level')"
 mix_title="$(printf '%s' "$mix_out" | jq -r '.items[] | select(.id=="R8") | .title')"
-if [ "$mix_lvl" != "PASS" ] || [[ "$mix_title" != *"5 条"* ]] || [[ "$mix_title" != *"最大单工程 2"* ]]; then
-  echo "FAIL r8_title_mix: want=PASS 且标题含总数 5 与「最大单工程 2」，got=${mix_lvl} ${mix_title}" >&2
+mix_detail="$(printf '%s' "$mix_out" | jq -r '.items[] | select(.id=="R8") | .detail')"
+if [ "$mix_lvl" != "PASS" ] || [[ "$mix_title" != *"5 条"* ]] || [[ "$mix_title" != *"最老"* ]] \
+   || [[ "$mix_detail" != *"pa=2"* ]] || [[ "$mix_detail" != *"pc=1"* ]]; then
+  echo "FAIL r8_title_mix: want=PASS 且标题含总数 5/最老年龄、detail 含每工程条数，got=${mix_lvl} ${mix_title} | ${mix_detail}" >&2
   exit 1
 fi
 N=$((N+1))

@@ -557,6 +557,65 @@ func TestListReviewQueueDedupesByMemory(t *testing.T) {
 	}
 }
 
+// pending 段不只等于「模型没跑」：judge 判成 unsure 的候选也必须可见、可回捞。
+func TestReviewPendingIncludesUnsureCandidate(t *testing.T) {
+	s := newTestStore(t)
+	unsure := newCandidate(t, s, "fact", "p", "模型不确定但仍在待判队列")
+	if err := s.MarkJudgeVerdict(unsure.Candidate.ID, "unsure", "m@v1", "证据不足"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+	// accept/reject 有明确初判，不进 pending。
+	decided := newCandidate(t, s, "fact", "p", "模型已给出 accept 初判")
+	if err := s.MarkJudgeVerdict(decided.Candidate.ID, "accept", "m@v1", "durable"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+
+	q, err := s.ListReviewQueue(ReviewQueuePending, 50)
+	if err != nil {
+		t.Fatalf("ListReviewQueue: %v", err)
+	}
+	if got := idsOf(q.States[ReviewQueuePending]); len(got) != 1 || got[0] != unsure.Candidate.ID {
+		t.Fatalf("pending 应只含 unsure 那条，got %v", got)
+	}
+	if q.States[ReviewQueuePending][0].JudgeVerdict != "unsure" {
+		t.Fatalf("pending 行应带 judge_verdict，got %+v", q.States[ReviewQueuePending][0])
+	}
+	if q.Counts[ReviewQueuePending] != 1 {
+		t.Fatalf("pending 计数应含 unsure，got %d", q.Counts[ReviewQueuePending])
+	}
+}
+
+// judge 自动采纳的记忆与 model-auto 同属自动产物，必须进复核摘要。
+func TestReviewSummaryIncludesJudgeAcceptedMemory(t *testing.T) {
+	s := newTestStore(t)
+	res, err := s.Add(AddInput{Content: "judge 自动采纳、等待人复核的记忆", Source: "distill-accept", Project: "p"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE memories SET review_state = '' WHERE id = ?`, res.ID); err != nil {
+		t.Fatalf("reset review_state: %v", err)
+	}
+	// low_confidence 是必进摘要的低置信理由码，避免依赖高影响抽样。
+	if _, err := s.db.Exec(`INSERT INTO commit_decisions
+		(id, candidate_id, revision, evidence_hash, action, actor, reason_codes_json,
+		 memory_id, model_tag, created_memory, idempotency_key, created_at)
+		VALUES ('dec-judge','cand-judge',0,'','auto_commit','judge','["low_confidence"]',?,'j@v1',1,'key-judge',1700000000)`,
+		res.ID); err != nil {
+		t.Fatalf("insert decision: %v", err)
+	}
+
+	q, err := s.ListReviewQueue(ReviewQueueSummary, 50)
+	if err != nil {
+		t.Fatalf("ListReviewQueue: %v", err)
+	}
+	if len(q.States[ReviewQueueSummary]) != 1 || q.States[ReviewQueueSummary][0].MemoryID != res.ID {
+		t.Fatalf("judge 自动采纳的记忆应进 summary，got %+v", q.States[ReviewQueueSummary])
+	}
+	if q.States[ReviewQueueSummary][0].Actor != judgeActor {
+		t.Fatalf("summary 应保留 judge actor，got %+v", q.States[ReviewQueueSummary][0])
+	}
+}
+
 func TestListReviewQueueUnknownStateAndLimit(t *testing.T) {
 	s := newTestStore(t)
 	if _, err := s.ListReviewQueue("bogus", 10); err == nil {

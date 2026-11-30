@@ -276,7 +276,7 @@ func TestCmdGCCandidatesAndTextList(t *testing.T) {
 	out, err := captureStdout(t, func() error {
 		return cmdReview([]string{"ls", "--state", "pending", "--db", db})
 	})
-	if err != nil || !strings.Contains(out, "待判定：1") {
+	if err != nil || !strings.Contains(out, "待判定（含模型不确定）：1") {
 		t.Fatalf("四态视图应打出 pending 计数，got %q %v", out, err)
 	}
 	if err := cmdGC([]string{"--db", db, "--candidates"}); err != nil {
@@ -300,7 +300,7 @@ func TestDistillSkippedOnEmptyQueue(t *testing.T) {
 	none, err := captureStdout(t, func() error {
 		return cmdReview([]string{"ls", "--state", "pending", "--db", db})
 	})
-	if err != nil || !strings.Contains(none, "待判定：0") {
+	if err != nil || !strings.Contains(none, "待判定（含模型不确定）：0") {
 		t.Fatalf("空候选视图，got %q %v", none, err)
 	}
 }

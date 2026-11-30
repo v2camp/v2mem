@@ -759,7 +759,7 @@ func TestMaintainModelAutoEndToEndFlow(t *testing.T) {
 	}
 }
 
-// ---------- S15：maintain --stage 全阶段（proposal/adjudicate/consolidate/gc） ----------
+// ---------- S15：maintain --stage 全阶段（proposal/adjudicate/consolidate/snapshot/gc） ----------
 
 // stageNames 按报告顺序取出 stages[].name。
 func stageNames(got map[string]any) []string {
@@ -804,6 +804,64 @@ func TestMaintainStageRejectsUnknownValue(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--stage") {
 		t.Fatalf("未知 --stage 应报用法错误，got %v", err)
+	}
+}
+
+// 阶段解析：默认仍是 proposal；all 含 snapshot；顺序由 maintainStageOrder 决定；
+// 非法值与 all 混用都必须把 snapshot 列进可用阶段/已包含阶段。
+func TestParseMaintainStagesSnapshot(t *testing.T) {
+	cases := []struct {
+		spec      string
+		modelAuto bool
+		want      []string
+	}{
+		{"", false, []string{"proposal"}},
+		{"snapshot", false, []string{"snapshot"}},
+		{"gc,snapshot", false, []string{"snapshot", "gc"}},
+		{"close,gc", false, []string{"close", "gc"}},
+		{"all", false, []string{"proposal", "consolidate", "snapshot", "close", "gc"}},
+		{"all", true, []string{"proposal", "adjudicate", "consolidate", "snapshot", "close", "gc"}},
+	}
+	for _, c := range cases {
+		got, err := parseMaintainStages(c.spec, c.modelAuto)
+		if err != nil {
+			t.Fatalf("parseMaintainStages(%q): %v", c.spec, err)
+		}
+		if strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Fatalf("parseMaintainStages(%q) = %v，期望 %v", c.spec, got, c.want)
+		}
+	}
+
+	for _, spec := range []string{"bogus", "all,proposal"} {
+		if _, err := parseMaintainStages(spec, false); err == nil || !strings.Contains(err.Error(), "close") {
+			t.Fatalf("parseMaintainStages(%q) 的报错文案应列出 close，got %v", spec, err)
+		}
+	}
+}
+
+// snapshot 单阶段 dry-run：无记忆证据时标 skipped/ok，而不是把空库当错误。
+func TestMaintainStageSnapshotDryRunEmpty(t *testing.T) {
+	db := testDB(t)
+	out, err := captureStdout(t, func() error {
+		return cmdMaintain([]string{"--db", db, "--stage", "snapshot", "--dry-run", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("maintain --stage=snapshot --dry-run: %v\n%s", err, out)
+	}
+	got := decodeJSONOut(t, out)
+	if names := stageNames(got); len(names) != 1 || names[0] != "snapshot" {
+		t.Fatalf("只应跑 snapshot，got %v\n%s", names, out)
+	}
+	entry := stageEntry(got, "snapshot")
+	if entry == nil || entry["status"] != "skipped" {
+		t.Fatalf("无记忆时 snapshot 应标 skipped：%v", entry)
+	}
+	counts := stageCounts(t, got, "snapshot")
+	if num(counts, "scanned") != 0 || num(counts, "snapshotted") != 0 || num(counts, "failed") != 0 {
+		t.Fatalf("空库计数应全 0：%v", counts)
+	}
+	if _, ok := readLastOK(t, db); ok {
+		t.Fatal("dry-run 不得写 maintain:last_ok")
 	}
 }
 
@@ -928,7 +986,7 @@ func TestMaintainStageAllOrderWithModelAuto(t *testing.T) {
 		t.Fatalf("maintain --stage=all: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "adjudicate", "consolidate", "gc"}
+	want := []string{"proposal", "adjudicate", "consolidate", "snapshot", "close", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
@@ -953,7 +1011,7 @@ func TestMaintainStageAllWithoutModelAutoSkipsAdjudicate(t *testing.T) {
 		t.Fatalf("maintain --stage=all: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "consolidate", "gc"}
+	want := []string{"proposal", "consolidate", "snapshot", "close", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
@@ -1026,12 +1084,15 @@ func TestMaintainStageAllDryRunWritesNothing(t *testing.T) {
 		t.Fatalf("maintain --stage=all --dry-run: %v\n%s", err, out)
 	}
 	got := decodeJSONOut(t, out)
-	want := []string{"proposal", "adjudicate", "consolidate", "gc"}
+	want := []string{"proposal", "adjudicate", "consolidate", "snapshot", "close", "gc"}
 	if names := stageNames(got); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("阶段顺序应为 %v，got %v\n%s", want, names, out)
 	}
 	if entry := stageEntry(got, "consolidate"); entry["status"] != "skipped" {
 		t.Fatalf("consolidate 无预览模式，dry-run 应标 skipped：%v", entry)
+	}
+	if entry := stageEntry(got, "snapshot"); entry["status"] != "skipped" {
+		t.Fatalf("无记忆证据时 snapshot 应标 skipped：%v", entry)
 	}
 	if n := pendingCandidates(t, db, ""); n != beforePending {
 		t.Fatalf("dry-run 不得产生候选：前 %d 后 %d", beforePending, n)
@@ -1101,5 +1162,114 @@ func TestMaintainDefaultStageIsProposalOnly(t *testing.T) {
 	}
 	if num(got, "ok") != 1 {
 		t.Fatalf("默认行为应保持不变：%v", got)
+	}
+}
+
+// ---------- Task 5：maintain --stage=close（第一阶段只写不删） ----------
+
+// close 成功：两个周期文件落盘、报告字段齐全、period_closed 标记写入。
+// 同时把 HOME 指到临时目录：close 不需要模型配置，缺 model.json 也必须成功。
+func TestMaintainCloseStageWritesArtifactsAndMarker(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	db := testDB(t)
+	period := periodID(time.Now())
+
+	out, err := captureStdout(t, func() error {
+		return cmdMaintain([]string{"--db", db, "--stage", "close", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("maintain --stage=close: %v\n%s", err, out)
+	}
+	got := decodeJSONOut(t, out)
+	if got["period"] != period {
+		t.Fatalf("period = %v，want %s", got["period"], period)
+	}
+	if num(got, "metrics_written") != 1 || num(got, "samples_written") != 0 || num(got, "disposed") != 0 {
+		t.Fatalf("close 报告字段异常：%v\n%s", got, out)
+	}
+	counts := stageCounts(t, got, "close")
+	if num(counts, "metrics_written") != 1 || num(counts, "closed") != 1 || num(counts, "disposed") != 0 {
+		t.Fatalf("close 阶段计数异常：%v\n%s", counts, out)
+	}
+
+	metricsPath := periodMetricsPath(db, period)
+	samplesPath := periodSamplesPath(db, period)
+	for _, p := range []string{metricsPath, samplesPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("周期文件未写出 %s: %v", p, err)
+		}
+	}
+	if !strings.Contains(readPeriodFile(t, metricsPath), "# 周期指标 "+period) {
+		t.Fatalf("指标文件内容异常:\n%s", readPeriodFile(t, metricsPath))
+	}
+	if !strings.Contains(readPeriodFile(t, samplesPath), "# 周期样本 "+period) {
+		t.Fatalf("样本文件内容异常:\n%s", readPeriodFile(t, samplesPath))
+	}
+	if v, ok := metaValue(t, db, periodClosedMetaKey(period)); !ok || v == "" {
+		t.Fatalf("成功后应写 %s，got %q/%v", periodClosedMetaKey(period), v, ok)
+	}
+}
+
+// close 的 --dry-run：零写（不建目录、不落文件、不写标记、不打成功水位），
+// 但报告里必须给出将写的文件与样本计数。
+func TestMaintainCloseStageDryRunWritesNothing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	db := testDB(t)
+	period := periodID(time.Now())
+
+	out, err := captureStdout(t, func() error {
+		return cmdMaintain([]string{"--db", db, "--stage", "close", "--dry-run", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("maintain --stage=close --dry-run: %v\n%s", err, out)
+	}
+	got := decodeJSONOut(t, out)
+	if got["dry_run"] != true || got["period"] != period {
+		t.Fatalf("dry-run 报告异常：%v\n%s", got, out)
+	}
+	if num(got, "metrics_written") != 0 || num(got, "samples_written") != 0 || num(got, "disposed") != 0 {
+		t.Fatalf("dry-run 不得声明已写：%v\n%s", got, out)
+	}
+	counts := stageCounts(t, got, "close")
+	if num(counts, "would_write_metrics") != 1 || num(counts, "metrics_written") != 0 {
+		t.Fatalf("dry-run 应报告将写指标文件：%v", counts)
+	}
+	if _, err := os.Stat(periodsDir(db)); !os.IsNotExist(err) {
+		t.Fatalf("dry-run 不得创建周期目录（%v）", err)
+	}
+	if _, ok := metaValue(t, db, periodClosedMetaKey(period)); ok {
+		t.Fatal("dry-run 不得写 period_closed")
+	}
+	if _, ok := readLastOK(t, db); ok {
+		t.Fatal("dry-run 不得写 maintain:last_ok")
+	}
+}
+
+// close 写文件失败：阶段报错、不写标记、不打成功水位。
+// 用同名普通文件占住 periods 路径，MkdirAll 必然失败，且不依赖权限位。
+func TestMaintainCloseStageFailureSkipsMarker(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	db := testDB(t)
+	period := periodID(time.Now())
+	if err := os.WriteFile(periodsDir(db), []byte("占位"), 0o600); err != nil {
+		t.Fatalf("占位 periods: %v", err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return cmdMaintain([]string{"--db", db, "--stage", "close", "--json"})
+	})
+	if err == nil {
+		t.Fatalf("写周期文件失败应非零退出\n%s", out)
+	}
+	got := decodeJSONOut(t, out)
+	entry := stageEntry(got, "close")
+	if entry == nil || entry["status"] != "error" || entry["error"] == "" {
+		t.Fatalf("close 阶段应带 status=error 与原因：%v\n%s", entry, out)
+	}
+	if _, ok := metaValue(t, db, periodClosedMetaKey(period)); ok {
+		t.Fatal("失败时不得写 period_closed")
+	}
+	if _, ok := readLastOK(t, db); ok {
+		t.Fatal("失败时不得写 maintain:last_ok")
 	}
 }

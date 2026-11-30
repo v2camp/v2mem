@@ -29,7 +29,8 @@ func gcExecSQL(t *testing.T, db, query string) {
 
 // 保留集里任何一段读不回来（坏文件/丢文件），整轮 GC 一个文件都不许删：
 // 坏的保留集意味着库况已经超出自动 GC 的理解范围，删除只会让损失扩大。
-// 坏文件用「截断 gzip 尾部」制造——整文件 hash 与回读都会失败。
+// 保留集 = memory_evidence.archive_hash 钉住的段（spec §5），这里把 keep
+// 钉进记忆证据链；坏文件用「截断 gzip 尾部」制造——整文件 hash 与回读都会失败。
 func TestGCEvidenceRefusesWhenKeepSetUnreadable(t *testing.T) {
 	e, db := newTestEngine(t)
 	keep, err := e.Capture(rawEvent("u-keep"))
@@ -40,10 +41,10 @@ func TestGCEvidenceRefusesWhenKeepSetUnreadable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Capture(u-orphan): %v", err)
 	}
-	// orphan 的观测被回收 + 序号已发窗（Bundle 行已按保留期回收的库况）→ 进待删集合；
-	// keep 的观测还在 → 留在保留集。
+	pinArchiveToMemory(t, e, db, keep.ArchiveHash)
+	// orphan 的观测被回收（观测已不是引用，仅是真实库况）→ orphan 进待删集合；
+	// keep 被 memory_evidence 钉住 → 留在保留集。
 	gcExecSQL(t, db, `DELETE FROM observations WHERE event_uid = 'u-orphan'`)
-	gcExecSQL(t, db, `UPDATE evidence_sources SET cursor_seq = last_seq`)
 
 	keepPath := filepath.Join(e.ArchiveDir(), keep.ArchiveHash+".jsonl.gz")
 	fi, err := os.Stat(keepPath)

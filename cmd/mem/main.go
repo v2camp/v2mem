@@ -50,6 +50,7 @@ const usageText = `v2mem (mem) — 个人 Agent 记忆系统
   mem reject <id|前缀>             拒绝候选
   mem review ls [选项]             复核队列（只读四态）：pending 待判定 / summary 未审核摘要 / quarantined 隔离 / failed 失败
   mem repair evidence [id...]     补证据链（幂等）：单条/批量/--all；--dry-run 只报告
+  mem repair snapshot [id...]     复制证据快照（幂等）：单条/批量/--all；--dry-run 只预演
   mem repair content [id...]      正文提炼：过程叙述改写成可执行规则；按归档可回滚
   mem sync   <远端url> [分支]       跨设备 git 同步：pull → 三方合并 → push（冲突可 --abort 复原）
   mem hook   [选项]                 harness 钩子入口（读 stdin JSON，输出注入内容）
@@ -98,18 +99,18 @@ gc 选项:
   --no-backup           危险：跳过 gc 前的库备份，并连同归档文件级备份一起跳过（逃生口）
   --backup-dir <dir>    备份根（默认 <库目录>/backup）；归档备份落在其 evidence-gc-<时间戳>/
   --obs                 只回收 observations（不删 memories）
-  --max-age <dur>       与 --obs 合用：观测保留时长（默认 720h）
-  --candidates          只回收候选：pending 超 14 天标过期，accepted 超 90 天删除（不删 memories）
+  --max-age <dur>       与 --obs 合用：观测保留时长（默认 168h，即 7 天）
+  --candidates          只回收候选：pending 超 7 天标过期，accepted/rejected/failed/expired 超 7 天删除（不删 memories）
   --evidence            回收无观测引用的证据归档段（先移入备份根，再删账本；可与 --obs 合用，先观测后归档）
   --evidence-grace <dur> 与 --evidence 合用：写入保护期（默认 1h，刚写入的段不回收）
   --audit               回收审计账本：超期的 distill_runs / read_traces（不删 memories）
-  --audit-age <dur>     与 --audit 合用：账本保留时长（默认 720h）
-  --retention           终态保留回收：rejected 90 天候选 / 完成 Bundle 30 天 / 孤立决策账 / 文件轮转（默认关）
+  --audit-age <dur>     与 --audit 合用：账本保留时长（默认 168h，即 7 天）
+  --retention           终态保留回收：终态候选 / 完成 Bundle / 孤立决策账 / 文件轮转（默认关）
   --dry-run             与 --retention 合用：只预览计数、零写入（默认关）
 
 maintain 选项:
   --catch-up            故障恢复模式：与默认行为等价（保留给 Harness / SOP 明示）
-  --stage <s>           阶段：proposal|adjudicate|consolidate|gc|all（默认 proposal；逗号可多选，顺序固定）
+  --stage <s>           阶段：proposal|adjudicate|consolidate|snapshot|close|gc|all（默认 proposal；逗号可多选，顺序固定）
   --model-auto          阶段含 proposal 时在之后追加自动裁决（默认关；adjudicate 需同时给）
   --adjudicate-scope <s> 裁决范围：this-run（只本轮 Bundle，默认）| all（全部 pending）
   --max-bundles <n>     本次最多处理几个 Bundle（默认 20）
@@ -143,7 +144,7 @@ hook 选项:
 
 兼容保留（下一轮随 P4/灰度删除）:
   accept / reject / judge / distill / gc / consolidate 仍可用，但只作人工运维与灾备兜底；
-  常规维护主入口是 mem maintain --stage=proposal|adjudicate|consolidate|gc|all。
+  常规维护主入口是 mem maintain --stage=proposal|adjudicate|consolidate|snapshot|gc|all。
 `
 
 // knownSubcommands 是子命令的**唯一清单**。
@@ -877,8 +878,8 @@ func cmdGC(args []string) error {
 	evOnly := fs.Bool("evidence", false, "回收无观测引用的证据归档（可与 --obs 合用）")
 	evGrace := fs.Duration("evidence-grace", time.Hour, "证据归档写入保护期（配合 --evidence）")
 	auditOnly := fs.Bool("audit", false, "回收超期的审计账本 distill_runs / read_traces（不删 memories）")
-	auditAge := fs.Duration("audit-age", 720*time.Hour, "审计账本保留时长（配合 --audit）")
-	maxAge := fs.Duration("max-age", 720*time.Hour, "observations 保留时长（配合 --obs）")
+	auditAge := fs.Duration("audit-age", TransientRetention, "审计账本保留时长（配合 --audit，默认 7 天）")
+	maxAge := fs.Duration("max-age", TransientRetention, "observations 保留时长（配合 --obs，默认 7 天）")
 	// S13：终态保留回收默认关；--dry-run 只预览不删（零写）。
 	retention := fs.Bool("retention", false, "终态保留回收：rejected 候选 / 完成 Bundle / 决策账 / 文件轮转（默认关）")
 	dryRun := fs.Bool("dry-run", false, "只预览不删除（配合 --retention）")
@@ -1050,15 +1051,15 @@ func cmdGCCandidates(c common) error {
 		return err
 	}
 	defer st.Close()
-	res, err := st.GCCandidates(14*24*time.Hour, 90*24*time.Hour)
+	res, err := st.GCCandidates(TransientRetention, TransientRetention)
 	if err != nil {
 		return err
 	}
 	if c.json {
 		return printJSON(res)
 	}
-	fmt.Printf("候选过期 %d，删除已采纳行 %d、过期行 %d、已拒行 %d（未改动 memories）\n",
-		res.Expired, res.Deleted, res.DeletedExpired, res.DeletedRejected)
+	fmt.Printf("候选过期 %d，删除已采纳行 %d、过期行 %d、已拒行 %d、失败行 %d（未改动 memories）\n",
+		res.Expired, res.Deleted, res.DeletedExpired, res.DeletedRejected, res.DeletedFailed)
 	return nil
 }
 

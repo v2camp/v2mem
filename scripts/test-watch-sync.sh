@@ -22,14 +22,16 @@ extra="$(comm -13 <(printf '%s\n' "$doc_ids") <(printf '%s\n' "$script_ids"))"
 [ -z "$missing" ] || fail "判据表有、脚本没实现的 ID: $(echo "$missing" | tr '\n' ' ')"
 [ -z "$extra" ]   || fail "脚本有、判据表没登记的 ID: $(echo "$extra" | tr '\n' ' ')"
 
-# ② R8 阈值：文档阈值列与脚本分级字面量必须同时存在。
-# 分组口径改了，但 5/15 两档不许单侧调整。
+# ② R8 阈值：2026-11-30 起判级改为「每工程最老可裁决 pending 年龄」3/6 天，
+# 文档阈值列与脚本常量必须同时存在；候选条数只作标题/detail，不许单侧改回条数口径。
 r8_row="$(grep -E '^\| \*\*R8\*\*' "$DOC" | head -1)"
 [ -n "$r8_row" ] || fail "§3 找不到 R8 行"
-printf '%s' "$r8_row" | grep -q '≤5'  || fail "§3 R8 的 PASS 线不是 ≤5"
-printf '%s' "$r8_row" | grep -q '>15' || fail "§3 R8 的 FAIL 线不是 >15"
-grep -q 'CAND_MAX" -le 5'  "$SCRIPT" || fail "脚本 R8 的 PASS 线不是 ≤5"
-grep -q 'CAND_MAX" -le 15' "$SCRIPT" || fail "脚本 R8 的 WARN 上界不是 15"
+printf '%s' "$r8_row" | grep -q '≤3 天'  || fail "§3 R8 的 PASS 线不是 ≤3 天"
+printf '%s' "$r8_row" | grep -q '>6 天' || fail "§3 R8 的 FAIL 线不是 >6 天"
+grep -Fq 'R8_WARN_AGE_S=$(( 3 * 86400 ))' "$SCRIPT" || fail "脚本 R8 的 PASS 线不是 3 天"
+grep -Fq 'R8_FAIL_AGE_S=$(( 6 * 86400 ))' "$SCRIPT" || fail "脚本 R8 的 WARN 上界不是 6 天"
+grep -Fq 'CAND_AGE_S" -le "$R8_WARN_AGE_S"' "$SCRIPT" || fail "脚本 R8 判级未按最老年龄"
+grep -q 'CAND_MAX' "$SCRIPT" && fail "脚本 R8 仍按条数判级（CAND_MAX）"
 # ②b R8 计量对象（2026-11-20 起「只数可裁决」，2026-11-26 候选命令并入 review）：
 # 文档写了 reviewable 口径，脚本就必须从 review ls 取数并按 reviewable 过滤；
 # 单侧改会退回「数 pending 行数」。
@@ -55,6 +57,19 @@ r12_row="$(grep -E '^\| \*\*R12\*\*' "$DOC" | head -1)"
 printf '%s' "$r12_row" | grep -q '失败 >3' || fail "§3 R12 的 FAIL 线不是 失败 >3"
 grep -q 'A_DISTILL_FAIL" -gt 3' "$SCRIPT" || fail "脚本 R12 的 FAIL 线不是 >3"
 grep -q 'A_DISTILL" -eq 0' "$SCRIPT"     || fail "脚本 R12 缺断链判级分支"
+# ④b R12 审计信号盲区（2026-11-28）：生产写侧 maintain --stage=proposal 只写库内
+# distill_runs、不产 audit event=distill。两侧都要写明「库内 run 只读对账、只入详情不改判级」，
+# 且 detail 不许再只说「核对总闸/确认是否有意关闭」——那会把 noop 误诊为断链。
+printf '%s' "$r12_row" | grep -q 'distill_runs' \
+  || fail "§3 R12 未写明库内 distill_runs 只读对账"
+grep -q 'FROM distill_runs WHERE started_at' "$SCRIPT" \
+  || fail "脚本 R12 未做库内 distill_runs 只读对账"
+grep -q '审计侧 0 条 distill 不等于链路停摆' "$SCRIPT" \
+  || fail "脚本 R12 缺审计盲区纠偏文案"
+grep -q 'R12_RUNS}（ok ' "$SCRIPT" \
+  || fail "脚本 R12 detail 未展示库内 run 计数"
+grep -q '确认是否是有意关闭' "$SCRIPT" \
+  && fail "脚本 R12 detail 仍把审计侧 0 直接归因为「总闸有意关闭」（noop 误诊）"
 
 # ⑤ R13 注入体量：文档两档字面量与脚本分级必须同步，无样本分支不许被删。
 # 这条判据守的是「查到了但送不进去」——R2 命中率看不出宿主把 stdout 换成占位。
@@ -72,31 +87,33 @@ if ! sed -n '/^## 5\./,/^## 6\./p' "$DOC" | grep -qE '^\| R3 '; then
   fail "§5 缺 R3 处置行（R3 FAIL 时会无动作可引用）"
 fi
 
-# ⑦ R15 阈值与只读边界：TTL 14 天两侧同步；巡检**只报不处置**。
-# 曾经的边界退化是「巡检替人执行 gc --candidates（内含删 90 天 accepted 行的 DELETE）」，
-# 所以这里既守正向文案，也用负向断言禁止再把写路径装回巡检。
+# ⑦ R15 阈值与只读边界：pending 年龄 3/6 天两侧同步；巡检**只报不处置**。
+# 曾经的边界退化是「巡检替人执行 gc」，所以这里既守正向文案，
+# 也用负向断言禁止再把写路径装回巡检。
 r15_row="$(grep -E '^\| \*\*R15\*\*' "$DOC" | head -1)"
 [ -n "$r15_row" ] || fail "§3 找不到 R15 行"
-printf '%s' "$r15_row" | grep -q '14 天' || fail "§3 R15 的 TTL 不是 14 天"
-grep -q 'TTL_DAYS=14' "$SCRIPT" || fail "脚本 R15 的 TTL_DAYS 不是 14"
+printf '%s' "$r15_row" | grep -q '≤3 天' || fail "§3 R15 的 WARN 线不是 3 天"
+printf '%s' "$r15_row" | grep -q '>6 天' || fail "§3 R15 的 FAIL 线不是 6 天"
+grep -Fq 'R15_WARN_DAYS=3' "$SCRIPT" || fail "脚本 R15 的 WARN 线不是 3 天"
+grep -Fq 'R15_FAIL_DAYS=6' "$SCRIPT" || fail "脚本 R15 的 FAIL 线不是 6 天"
 printf '%s' "$r15_row" | grep -q '只报不处置' || fail "§3 R15 没写明「只报不处置」"
 # 负向：巡检不许再有写开关 / 写子命令 / 替人判断连带删除。
 grep -q 'GC_DISABLED' "$SCRIPT" && fail "脚本仍保留 --no-gc 开关（GC_DISABLED）"
 grep -q -- '"$MEM_BIN" gc' "$SCRIPT" && fail "脚本仍会调用 mem gc（巡检必须只读）"
 grep -q 'ACC_OLD' "$SCRIPT" && fail "脚本仍查询待删的已采纳行（ACC_OLD）"
-# 正向：§5 必须给手工命令——处置归维护/人工。
+# 正向：§5 必须给手工命令——处置归维护/人工；7 天保留下主命令是周期关闭。
 r15_action="$(sed -n '/^## 5\./,/^## 6\./p' "$DOC" | grep -E '^\| R15 ' || true)"
-printf '%s' "$r15_action" | grep -q 'mem gc --candidates' \
-  || fail "§5 R15 处置未给手工命令"
+printf '%s' "$r15_action" | grep -q 'mem maintain --stage=close' \
+  || fail "§5 R15 处置未给手工命令 mem maintain --stage=close"
 
-# ⑦b S13 终态出口（2026-11-26）：物理删除与状态迁移是两条路，脚本 detail 与 §5
-# 处置都要提 mem gc --retention（rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账，
-# 默认关）。只提命令、不执行——巡检只读边界不变，TTL_DAYS=14 定值不漂移。
+# ⑦b S13 终态出口（2026-11-26）：物理删除与周期清理是两条路，脚本 detail 与 §5
+# 处置都要提 mem gc --retention（默认关）。只提命令、不执行——巡检只读边界不变。
 printf '%s' "$r15_action" | grep -q 'mem gc --retention' \
   || fail "§5 R15 处置缺 S13 终态物理删除出口 mem gc --retention"
-printf '%s' "$(grep 'add R15 WARN' "$SCRIPT" | grep '候选超期' || true)" | grep -q 'mem gc --retention' \
+printf '%s' "$(grep 'add R15 WARN' "$SCRIPT" | grep '只报不处置' || true)" | grep -q 'mem gc --retention' \
   || fail "脚本 R15 WARN detail 缺 S13 终态出口 mem gc --retention"
-grep -q 'TTL_DAYS=14' "$SCRIPT" || fail "S13 之后脚本 R15 的 TTL_DAYS 仍必须是 14"
+printf '%s' "$(grep 'add R15 PASS' "$SCRIPT" || true)" | grep -q '3 天 WARN / 6 天 FAIL' \
+  || fail "脚本 R15 PASS detail 未复述 3/6 天阈值"
 
 # ⑧ R3 口径：脚本 detail 与文档依据段都必须写明「端到端」。
 # 实证：文档长期写「实测量级 9–15ms」，而 R3 量的是端到端（进程启动 + 冷缓存 + 注入渲染），
@@ -208,15 +225,21 @@ printf '%s' "$r16_action" | grep -q 'mem maintain --catch-up' \
 sed -n '/^## 4\./,/^## 5\./p' "$DOC" | grep -q 'R16' \
   || fail "§4 冷启动例外未把 R16 列入「不降级」"
 
-# ⑬ R17 证据准入 SLA：15 天（1296000 秒）阈值两侧一致；数据源只用同一次 stats --json；
-# 不设 FAIL；§5 给人工命令但巡检仍只读。设计依据：design-data-lifecycle.md §5 休眠期豁免。
+# ⑬ R17 证据准入 SLA：3 天 WARN / 7 天 FAIL 阈值两侧一致；数据源只用同一次 stats --json；
+# 阈值与 7 天中间数据保留对齐；休眠期豁免写进 detail；
+# §5 给人工命令但巡检仍只读。设计依据：design-data-lifecycle.md §5 休眠期豁免。
 r17_row="$(grep -E '^\| \*\*R17\*\*' "$DOC" | head -1 || true)"
 [ -n "$r17_row" ] || fail "§3 找不到 R17 行"
-printf '%s' "$r17_row" | grep -Fq '15 天'     || fail "§3 R17 的 SLA 不是 15 天"
-printf '%s' "$r17_row" | grep -Fq '1296000'   || fail "§3 R17 的秒数不是 1296000"
-grep -Fq 'R17_MAX_AGE_S=$(( 15 * 86400 ))' "$SCRIPT" \
-  || fail "脚本 R17 的 SLA 常量不是 15*86400（1296000 秒）"
-grep -Fq '1296000 秒' "$SCRIPT" || fail "脚本 R17 detail 未报 1296000 秒"
+printf '%s' "$r17_row" | grep -Fq '3 天'  || fail "§3 R17 的 WARN 线不是 3 天"
+printf '%s' "$r17_row" | grep -Fq '7 天'  || fail "§3 R17 的 FAIL 线不是 7 天"
+printf '%s' "$r17_row" | grep -Fq '259200' || fail "§3 R17 的 WARN 秒数不是 259200"
+printf '%s' "$r17_row" | grep -Fq '604800' || fail "§3 R17 的 FAIL 秒数不是 604800"
+grep -Fq 'R17_WARN_AGE_S=$(( 3 * 86400 ))' "$SCRIPT" \
+  || fail "脚本 R17 的 WARN 常量不是 3*86400（259200 秒）"
+grep -Fq 'R17_FAIL_AGE_S=$(( 7 * 86400 ))' "$SCRIPT" \
+  || fail "脚本 R17 的 FAIL 常量不是 7*86400（604800 秒）"
+grep -Fq '259200 秒' "$SCRIPT" || fail "脚本 R17 detail 未报 259200 秒"
+grep -Fq '604800 秒' "$SCRIPT" || fail "脚本 R17 detail 未报 604800 秒"
 # 数据源两侧同名，且脚本只读同一份 STATS_JSON 的 backlog，不许另起 sqlite / CLI。
 for field in evidence_backlog_sources oldest_unconsumed_evidence_age_seconds; do
   printf '%s' "$r17_row" | grep -Fq "$field" || fail "§3 R17 未写明读 backlog.$field"
@@ -224,20 +247,23 @@ for field in evidence_backlog_sources oldest_unconsumed_evidence_age_seconds; do
 done
 stats_calls="$(grep -Fc '"$MEM_BIN" stats --json' "$SCRIPT")"
 [ "$stats_calls" -eq 1 ] || fail "mem stats --json 应只调用一次（R17 必须复用），实际 ${stats_calls} 次"
-if grep -q 'sqlite3' "$SCRIPT"; then
-  fail "脚本引入 sqlite3 调用（R17 必须只用 stats --json）"
+# R17 段内不许另起 sqlite / CLI；R12 的库内 distill_runs 只读对账是合法例外（见 ④b），
+# 不能因为脚本别处有 sqlite3 就误判 R17 违规（816658c 引入 R12 对账后此断言曾整体失效）。
+r17_block="$(sed -n '/^# R17 证据准入 SLA/,/^# ---------- 输出 ----------/p' "$SCRIPT")"
+if printf '%s\n' "$r17_block" | grep -q 'sqlite3'; then
+  fail "R17 段引入 sqlite3 调用（R17 必须只用 stats --json；R12 的 distill_runs 只读对账除外）"
 fi
-# 无 FAIL 档：文档 FAIL 列是「—...」，脚本也无 add R17 FAIL。
+# FAIL 档存在：文档 FAIL 列写 >7 天，脚本也要有 add R17 FAIL。
 r17_fail_col="$(printf '%s' "$r17_row" | awk -F'|' '{gsub(/[ \t]/,"",$7); print $7}')"
 case "$r17_fail_col" in
-  —*) ;;
-  *) fail "§3 R17 的 FAIL 档应为空（—），实际: ${r17_fail_col}" ;;
+  '>7天'*) ;;
+  *) fail "§3 R17 的 FAIL 档应为 >7 天，实际: ${r17_fail_col}" ;;
 esac
-if grep -q 'add R17 FAIL' "$SCRIPT"; then
-  fail "脚本 R17 设了 FAIL 档（休眠期豁免，参照 R16 不设 FAIL）"
-fi
+grep -q 'add R17 FAIL' "$SCRIPT" || fail "脚本 R17 缺 FAIL 档（>7 天）"
 r17_action="$(sed -n '/^## 5\./,/^## 6\./p' "$DOC" | grep -E '^\| R17 ' || true)"
 [ -n "$r17_action" ] || fail "§5 缺 R17 处置行"
+printf '%s' "$r17_action" | grep -Fq 'mem maintain --stage=close' \
+  || fail "§5 R17 处置未给 mem maintain --stage=close"
 printf '%s' "$r17_action" | grep -Fq 'mem maintain --catch-up' \
   || fail "§5 R17 处置未给 mem maintain --catch-up"
 sed -n '/^## 4\./,/^## 5\./p' "$DOC" | grep -Fq 'R17' \
@@ -263,4 +289,4 @@ if grep -q 'add R12 .*by_actor.*FAIL' "$SCRIPT"; then
   fail "脚本 R12 把 by_actor 用于判级（只能作 detail）"
 fi
 
-echo "ok  watch-sync: $(printf '%s\n' "$doc_ids" | wc -l | tr -d ' ') 个判据 ID 双向一致；R8 阈值 5/15 与「只数可裁决」口径同步；R12 阈值 >3 与断链分支同步、by_actor 只作 detail；R13 阈值 3600/8000 与无样本分支同步；§5 含 R3 处置行；R15 TTL 14 天与「只报不处置」的只读边界同步；R15 S13 终态出口（mem gc --retention）两处同步且 TTL_DAYS 定值不漂移；R16 维护可见性 24h 阈值与处置命令同步；R17 证据准入 SLA 15 天/1296000 秒两侧同步、无 FAIL 档、只读单一 stats 来源；R3 端到端/纯检索口径与副本对照法两处同步；R11 高水位口径（帧数≠滞留）两处同步；枚举到 R${max_r}"
+echo "ok  watch-sync: $(printf '%s\n' "$doc_ids" | wc -l | tr -d ' ') 个判据 ID 双向一致；R8 年龄 3/6 天与「只数可裁决、跨工程不相加」口径同步；R12 阈值 >3 与断链分支同步、by_actor 只作 detail；R13 阈值 3600/8000 与无样本分支同步；§5 含 R3 处置行；R15 年龄 3/6 天与「只报不处置」的只读边界同步；R15 S13 终态出口（mem gc --retention）两处同步；R16 维护可见性 24h 阈值与处置命令同步；R17 证据准入 SLA 3 天/7 天（259200/604800 秒）两侧同步、FAIL 档两处存在、只读单一 stats 来源；R3 端到端/纯检索口径与副本对照法两处同步；R11 高水位口径（帧数≠滞留）两处同步；枚举到 R${max_r}"

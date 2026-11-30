@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/v2camp/v2mem/internal/commit"
+	"github.com/v2camp/v2mem/internal/scrub"
 	"github.com/v2camp/v2mem/internal/similarity"
 )
 
@@ -84,6 +85,8 @@ type ReviewItem struct {
 	// Actor/Action 是该行最近一次裁决；没有裁决留空。
 	Actor  string `json:"actor,omitempty"`
 	Action string `json:"action,omitempty"`
+	// JudgeVerdict 是判定器的初判（accept/reject/unsure）；空表示模型还没跑过。
+	JudgeVerdict string `json:"judge_verdict,omitempty"`
 }
 
 // ReviewQueue 是四态视图的完整投影，可直接 JSON 序列化。
@@ -322,7 +325,8 @@ func (s *Store) countReviewState(state string) (int, error) {
 	var q string
 	switch state {
 	case ReviewQueuePending:
-		q = `SELECT COUNT(*) FROM candidates WHERE status = 'pending' AND judge_verdict = ''`
+		// pending 段 = 「还没结论、等人工/重判」：模型没跑（''）或模型拿不定主意（unsure）。
+		q = `SELECT COUNT(*) FROM candidates WHERE status = 'pending' AND judge_verdict IN ('', 'unsure')`
 	case ReviewQueueQuarantined:
 		q = `SELECT COUNT(*) FROM candidates WHERE status = 'quarantined'`
 	case ReviewQueueFailed:
@@ -337,9 +341,13 @@ func (s *Store) countReviewState(state string) (int, error) {
 	return n, nil
 }
 
-// modelAutoActor 与 commit.ActorModelAuto 同值。store 不 import commit 的常量表
-// 只是为了避免把 SQL 字符串拼成变量；两处一致性由 cmd/mem 的测试守卫。
-const modelAutoActor = "model-auto"
+// modelAutoActor / judgeActor 分别与 commit.ActorModelAuto / commit.ActorJudge 同值。
+// store 不 import commit 的常量表只是为了避免把 SQL 字符串拼成变量；
+// 两处一致性由 cmd/mem 的测试守卫。
+const (
+	modelAutoActor = "model-auto"
+	judgeActor     = "judge"
+)
 
 func (s *Store) listReviewState(state string, limit int, now int64) ([]ReviewItem, error) {
 	switch state {
@@ -352,7 +360,7 @@ func (s *Store) listReviewState(state string, limit int, now int64) ([]ReviewIte
 func (s *Store) listReviewCandidates(state string, limit int, now int64) ([]ReviewItem, error) {
 	q := `SELECT c.id, c.kind, c.scope, c.status, c.status_reason, c.attempt, c.created_at,
 			COALESCE(c.memory_id, ''), COALESCE(d.actor, ''), COALESCE(d.action, ''),
-			c.project, c.content, c.attributed_to
+			c.project, c.content, c.attributed_to, c.judge_verdict
 		FROM candidates c
 		LEFT JOIN commit_decisions d ON d.id = (
 			SELECT d2.id FROM commit_decisions d2 WHERE d2.candidate_id = c.id
@@ -360,8 +368,9 @@ func (s *Store) listReviewCandidates(state string, limit int, now int64) ([]Revi
 		WHERE c.status = ?`
 	args := []any{state}
 	if state == ReviewQueuePending {
-		// pending 段 = 模型还没跑过的：judge_verdict 非空的已被看过，留在人工裁决队列而不是这里。
-		q += ` AND c.judge_verdict = ''`
+		// pending 段 = 「还没结论」：模型没跑（''）或模型拿不定主意（unsure）。
+		// accept/reject 已有明确初判，留在人工裁决队列而不是这里。
+		q += ` AND c.judge_verdict IN ('', 'unsure')`
 	}
 	q += ` ORDER BY c.created_at ASC, c.id ASC LIMIT ?`
 	args = append(args, limit)
@@ -377,7 +386,7 @@ func (s *Store) listReviewCandidates(state string, limit int, now int64) ([]Revi
 		var createdAt int64
 		if err := rows.Scan(&it.ID, &it.Kind, &it.Scope, &it.Status, &it.StatusReason,
 			&it.Attempt, &createdAt, &it.MemoryID, &it.Actor, &it.Action,
-			&it.Project, &it.Content, &it.AttributedTo); err != nil {
+			&it.Project, &it.Content, &it.AttributedTo, &it.JudgeVerdict); err != nil {
 			return nil, err
 		}
 		it.CreatedAt = createdAt
@@ -405,13 +414,13 @@ func (s *Store) reviewSummaryItems(now int64) ([]ReviewItem, error) {
 			d.reason_codes_json, d.actor, d.created_at
 		FROM commit_decisions d
 		JOIN memories m ON m.id = d.memory_id
-		WHERE d.actor = ? AND m.review_state = '' AND d.memory_id <> ''
+		WHERE d.actor IN (?, ?) AND m.review_state = '' AND d.memory_id <> ''
 		  AND d.id = (
 			SELECT d2.id FROM commit_decisions d2
-			WHERE d2.memory_id = d.memory_id AND d2.actor = ?
+			WHERE d2.memory_id = d.memory_id AND d2.actor IN (?, ?)
 			ORDER BY d2.created_at DESC, d2.revision DESC, d2.id DESC LIMIT 1)
 		ORDER BY d.created_at ASC, d.memory_id ASC`,
-		modelAutoActor, modelAutoActor)
+		modelAutoActor, judgeActor, modelAutoActor, judgeActor)
 	if err != nil {
 		return nil, err
 	}
@@ -564,6 +573,65 @@ func (s *Store) memoryReviewByID(ctx context.Context, q sqlQuerier, id string) (
 	return r, err
 }
 
+// mergeProvenanceAttribution 把一次采纳的归因并入 provenance JSON。
+//
+// 归因前移的目的：commit_decisions 只保留 7 天，按版本回滚与标定统计不能依赖它。
+// 已有键（source/preview/original_hash 等）原样保留；旧行的非 JSON 自由文本包一层
+// legacy 键，不丢信息。modelTag 为空（人工 accept）时不写空的 model_tag /
+// prompt_version / prompt_hash 键，避免把「没有归因」伪装成一次模型版本。
+//
+// prompt_hash 目前是 model_tag 的稳定指纹：提示词还没文件化，没有独立的提示词正文
+// 可哈希；等提示词文件化后换成对真实 prompt 内容做 sha256。prompt_version 取
+// model_tag 中 @ 之后的部分（model@promptver 约定）。
+func mergeProvenanceAttribution(raw, actor, modelTag string) string {
+	m := map[string]any{}
+	if s := strings.TrimSpace(raw); s != "" {
+		if err := json.Unmarshal([]byte(s), &m); err != nil {
+			m = map[string]any{"legacy": s}
+		} else if m == nil {
+			// 旧行可能是字面量 null：解出来是 nil map，赋值会 panic。
+			m = map[string]any{}
+		}
+	}
+	if a := strings.TrimSpace(actor); a != "" {
+		m["actor"] = a
+	}
+	if tag := strings.TrimSpace(modelTag); tag != "" {
+		m["model_tag"] = tag
+		if at := strings.LastIndex(tag, "@"); at >= 0 {
+			if v := strings.TrimSpace(tag[at+1:]); v != "" {
+				m["prompt_version"] = v
+			}
+		}
+		sum := sha256.Sum256([]byte(tag))
+		m["prompt_hash"] = fmt.Sprintf("%x", sum)
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+// mergeAcceptProvenance 读取记忆现有 provenance（为空时用 base）并并入归因。
+// base 是本次证据链生成的 provenance；已有非空 provenance 优先，保留别处写下的
+// 证据链（同一记忆可能由多个候选收敛而来）。
+func mergeAcceptProvenance(ctx context.Context, q sqlQuerier, memoryID, base, actor, modelTag string) (string, error) {
+	var raw string
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(provenance, '') FROM memories WHERE id = ?`,
+		memoryID).Scan(&raw); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(raw) != "" {
+		base = raw
+	}
+	merged := mergeProvenanceAttribution(base, actor, modelTag)
+	if _, err := q.ExecContext(ctx, `UPDATE memories SET provenance = ? WHERE id = ?`, merged, memoryID); err != nil {
+		return "", err
+	}
+	return merged, nil
+}
+
 // provenanceWithOriginalHash 把「修正前的 content_hash」并入 provenance。
 //
 // content_hash 同时是跨设备归并的身份键（sync.go 头部），人工修正会让本机换一个
@@ -606,6 +674,10 @@ func (s *Store) ApplyMemoryReview(in MemoryReviewInput) (*MemoryReviewReport, er
 		return nil, err
 	}
 	in.MemoryID = resolved
+	// 写库前统一打码：correct 的正文与 withdraw 的原因都来自用户输入，
+	// 不能让明文密钥进 memories.content 或 commit_decisions.reason_codes_json。
+	in.Content = scrub.Apply(in.Content, false)
+	in.Reason = scrub.Apply(in.Reason, false)
 	switch in.Action {
 	case ReviewActionConfirm, ReviewActionCorrect, ReviewActionWithdraw, ReviewActionRestore:
 	default:
@@ -824,6 +896,66 @@ func (s *Store) recoverCandidatesForMemory(ctx context.Context, q sqlQuerier,
 	return out, nil
 }
 
+// ---------- 候选回捞（failed / unsure / rejected） ----------
+
+// RequeueCandidate 把一条可回捞的候选放回 pending 重判。
+//
+// 可回捞的三种状态（与 docs/design-data-lifecycle.md §6.4 的样本来源对齐）：
+//   - failed：上游故障（CLI 未认证、网络、模板漂移）留下的可重试项；
+//   - pending + judge_verdict='unsure'：模型拿不定主意，人工要求再判一次；
+//   - rejected：被 judge 或人工否决后反悔，需要单条回捞（批量走 rollback）。
+//
+// 与 RequeueFailedCandidate 同一条痕迹清理规则：attempt 归零、judge_* 清空、
+// decided_at 清空、revision+1（并发裁决靠 CAS 落败），并记一条 reopen 裁决账。
+// 放 review.go 而不是 judge.go：它是复核动作面的专属回捞路径。
+func (s *Store) RequeueCandidate(idOrPrefix string) (*Candidate, error) {
+	view, err := s.ResolveCandidate(idOrPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var reasonCode string
+	err = s.withImmediateTx(func(ctx context.Context, q sqlQuerier) error {
+		var status, verdict string
+		if err := q.QueryRowContext(ctx,
+			`SELECT status, judge_verdict FROM candidates WHERE id = ?`, view.ID).
+			Scan(&status, &verdict); err != nil {
+			return err
+		}
+		switch {
+		case status == "failed":
+			reasonCode = "requeue_failed"
+		case status == "pending" && verdict == "unsure":
+			reasonCode = "requeue_unsure"
+		case status == "rejected":
+			reasonCode = "requeue_rejected"
+		default:
+			return fmt.Errorf("%w: 候选 %s 状态为 %s（判定 %q），只有 failed、unsure 或 rejected 可以 requeue",
+				ErrCandidateClosed, view.ID, status, verdict)
+		}
+		res, err := q.ExecContext(ctx, `UPDATE candidates
+			SET status = 'pending', decided_at = NULL, status_reason = '',
+			    attempt = 0, judge_verdict = '', judge_model = '', judge_reason = '',
+			    revision = revision + 1
+			WHERE id = ? AND revision = ?`, view.ID, view.Revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: 候选 %s 在 requeue 期间被并发修改", ErrRevisionConflict, view.ID)
+		}
+		return recordDecision(ctx, q, view.ID, view.Revision, "",
+			commit.ActionReopen, commit.ActorHuman, []string{reasonCode}, "", "", false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.candidateByID(view.ID)
+}
+
 // ---------- 按版本回滚（§6.4 / §11.1） ----------
 
 // RollbackReport 是按 model@promptver 回滚的完整回报（--json 直接输出）。
@@ -832,33 +964,39 @@ func (s *Store) recoverCandidatesForMemory(ctx context.Context, q sqlQuerier,
 // JudgeReopened/JudgeSkipped 是第二段（Judge 驳回）的计数，与上面记忆级口径并列：
 // judge 驳回不新建记忆，只能把候选退回 pending，混进 matched 会让两件事都没法解释。
 type RollbackReport struct {
-	ModelTag         string   `json:"model_tag"`
-	Matched          int      `json:"matched"`
-	Withdrawn        int      `json:"withdrawn"`
-	Skipped          int      `json:"skipped"`
-	Already          int      `json:"already"`
-	Reopened         int      `json:"reopened"`
-	JudgeReopened    int      `json:"judge_reopened"`
-	JudgeSkipped     int      `json:"judge_skipped"`
-	DryRun           bool     `json:"dry_run"`
-	WithdrawnIDs     []string `json:"withdrawn_ids"`
-	SkippedIDs       []string `json:"skipped_ids"`
-	AlreadyIDs       []string `json:"already_ids"`
-	ReopenedIDs      []string `json:"reopened_ids"`
-	JudgeReopenedIDs []string `json:"judge_reopened_ids"`
-	JudgeSkippedIDs  []string `json:"judge_skipped_ids"`
+	ModelTag      string `json:"model_tag"`
+	Matched       int    `json:"matched"`
+	Withdrawn     int    `json:"withdrawn"`
+	Skipped       int    `json:"skipped"`
+	Already       int    `json:"already"`
+	Reopened      int    `json:"reopened"`
+	JudgeReopened int    `json:"judge_reopened"`
+	JudgeSkipped  int    `json:"judge_skipped"`
+	// ProvenanceMatched 是只靠记忆 provenance 命中、第一段没找到的条数
+	// （commit_decisions 已被 7 天保留清理时的主要路径）。这些行同时计入
+	// Matched 与 Withdrawn/Skipped/Already。
+	ProvenanceMatched int      `json:"provenance_matched"`
+	DryRun            bool     `json:"dry_run"`
+	WithdrawnIDs      []string `json:"withdrawn_ids"`
+	SkippedIDs        []string `json:"skipped_ids"`
+	AlreadyIDs        []string `json:"already_ids"`
+	ReopenedIDs       []string `json:"reopened_ids"`
+	JudgeReopenedIDs  []string `json:"judge_reopened_ids"`
+	JudgeSkippedIDs   []string `json:"judge_skipped_ids"`
 }
 
 // RollbackModelTag 撤回某个 model@promptver 的自动产物（只撤回、不删行）。
 //
-// 两段命中，同一事务语义、同一份报告：
+// 三段命中，同一事务语义、同一份报告：
 //  1. 记忆级：created_memory=1 且 model_tag 精确相等的自动记忆。人工已确认/修正的跳过
 //     并报告（不得盲目删除），已撤回的计入 already；其余标 withdrawn + 候选回 rejected
 //     + 写一条 reopen 决策（保 G9 口径）。
 //  2. 候选级：该 tag 下 actor=judge 的 reject 且候选仍 rejected。人工之后接手过
 //     （reopen/accept/reject）的跳过并报告；其余退回 pending 并记 reopen。
+//  3. 记忆 provenance 补扫：commit_decisions 被 7 天保留清理后，按 memories.provenance
+//     里前移的 model_tag 找回目标，规则与第一段相同；seen 去重，不重复动作。
 //
-// dryRun 时两段都只算报告、零业务写入；重跑因状态已变（withdrawn / pending）天然幂等。
+// dryRun 时三段都只算报告、零业务写入；重跑因状态已变（withdrawn / pending）天然幂等。
 func (s *Store) RollbackModelTag(modelTag string, dryRun bool, now int64) (*RollbackReport, error) {
 	modelTag = strings.TrimSpace(modelTag)
 	if modelTag == "" {
@@ -897,50 +1035,100 @@ func (s *Store) RollbackModelTag(modelTag string, dryRun bool, now int64) (*Roll
 		}
 		rows.Close()
 
-		seen := map[string]bool{}
-		for _, h := range hits {
-			if seen[h.memID] {
-				continue // 同一记忆被多条裁决命中只处理一次
-			}
-			seen[h.memID] = true
+		// processHit 是记忆级命中共用的迁移：状态判定 + 撤回 + 候选恢复 + reopen。
+		// 第一段（commit_decisions）与第三段（provenance）必须同一口径。
+		processHit := func(memID string) error {
 			var state string
 			if err := q.QueryRowContext(ctx,
-				`SELECT review_state FROM memories WHERE id = ?`, h.memID).Scan(&state); err != nil {
+				`SELECT review_state FROM memories WHERE id = ?`, memID).Scan(&state); err != nil {
 				return err
 			}
 			rep.Matched++
 			switch state {
 			case ReviewStateConfirmed, ReviewStateCorrected:
 				rep.Skipped++
-				rep.SkippedIDs = append(rep.SkippedIDs, h.memID)
-				continue // 人工决定不得被批量回滚覆盖
+				rep.SkippedIDs = append(rep.SkippedIDs, memID)
+				return nil // 人工决定不得被批量回滚覆盖
 			case ReviewStateWithdrawn:
 				rep.Already++
-				rep.AlreadyIDs = append(rep.AlreadyIDs, h.memID)
-				continue
+				rep.AlreadyIDs = append(rep.AlreadyIDs, memID)
+				return nil
 			}
 			rep.Withdrawn++
-			rep.WithdrawnIDs = append(rep.WithdrawnIDs, h.memID)
+			rep.WithdrawnIDs = append(rep.WithdrawnIDs, memID)
 			if dryRun {
-				continue // 零写入：只报计划动作
+				return nil // 零写入：只报计划动作
 			}
 			if _, err := q.ExecContext(ctx, `UPDATE memories
 				SET review_state = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ?`,
-				ReviewStateWithdrawn, now, "human", h.memID); err != nil {
+				ReviewStateWithdrawn, now, "human", memID); err != nil {
 				return err
 			}
-			ids, err := s.recoverCandidatesForMemory(ctx, q, h.memID, "review_rollback:"+modelTag, now)
+			ids, err := s.recoverCandidatesForMemory(ctx, q, memID, "review_rollback:"+modelTag, now)
 			if err != nil {
 				return err
 			}
 			for _, cid := range ids {
 				// reopen 决策：把「这条按版本被重开/撤回」留在裁决历史里（保 G9 口径）。
 				if err := recordDecision(ctx, q, cid, 0, "", commit.ActionReopen, "human",
-					[]string{"review_rollback", modelTag}, h.memID, modelTag, false); err != nil {
+					[]string{"review_rollback", modelTag}, memID, modelTag, false); err != nil {
 					return err
 				}
 				rep.Reopened++
 				rep.ReopenedIDs = append(rep.ReopenedIDs, cid)
+			}
+			return nil
+		}
+
+		seen := map[string]bool{}
+		for _, h := range hits {
+			if seen[h.memID] {
+				continue // 同一记忆被多条裁决命中只处理一次
+			}
+			seen[h.memID] = true
+			if err := processHit(h.memID); err != nil {
+				return err
+			}
+		}
+
+		// 第三段：按记忆 provenance 补扫。commit_decisions 被 7 天保留清理后，
+		// 这是按版本回滚的唯一入口。SQL LIKE 只做粗筛（通配符只会多不会少），
+		// 再解析 JSON 精确比对 model_tag，避免把相似 tag 误撤回。
+		prows, err := q.QueryContext(ctx, `SELECT id, COALESCE(provenance, '') FROM memories
+			WHERE provenance LIKE ?`, "%"+modelTag+"%")
+		if err != nil {
+			return err
+		}
+		var provIDs []string
+		for prows.Next() {
+			var id, prov string
+			if err := prows.Scan(&id, &prov); err != nil {
+				prows.Close()
+				return err
+			}
+			if seen[id] {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(prov), &m) != nil {
+				continue // legacy 非 JSON 行没有 model_tag，无从归因
+			}
+			if tag, _ := m["model_tag"].(string); strings.TrimSpace(tag) != modelTag {
+				continue
+			}
+			provIDs = append(provIDs, id)
+		}
+		if err := prows.Err(); err != nil {
+			prows.Close()
+			return err
+		}
+		prows.Close()
+		// 收齐后再逐条处理：避免在未关闭的 rows 上执行写语句。
+		for _, id := range provIDs {
+			seen[id] = true
+			rep.ProvenanceMatched++
+			if err := processHit(id); err != nil {
+				return err
 			}
 		}
 		return nil

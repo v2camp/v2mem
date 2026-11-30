@@ -498,9 +498,10 @@ func captureTranscriptFailOpen(db, hname, project string, in hookInput, noScrub 
 	seen := 0
 	unparsed := 0
 
-	// MEM_EVIDENCE_BATCH 是方案 B 的灰度开关，默认关：关闭时逐字走原逐条路径。
-	// 开启时把 transcript 增量攒成批，一次归档 fsync + 一个 DB 事务。
-	batchEnabled := os.Getenv("MEM_EVIDENCE_BATCH") == "1"
+	// 默认批量（2026-11-27 转正）：把 transcript 增量攒成批，一次归档 fsync +
+	// 一个 DB 事务。显式 MEM_EVIDENCE_BATCH=0 回滚到逐条路径；两条路径写入的
+	// 归档/账目语义一致，只是批次粒度不同。
+	batchEnabled := os.Getenv("MEM_EVIDENCE_BATCH") != "0"
 	pending := make([]evidence.RawEvent, 0, evidenceBatchMaxRecords)
 	var pendingBytes int64
 	pendingOffset := offset

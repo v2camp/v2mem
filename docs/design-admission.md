@@ -1,14 +1,15 @@
 # 准入判定（`mem judge`）
 
-> 目标：把「候选积压」从人工按钮变成自动判定，同时不把未标定的推测写进主库。
+> 目标：把「候选积压」从人工按钮变成自动判定，同时不让未经矩阵校验的推测直接改主库。
 > 判据权威：[`VALUE.md`](./VALUE.md) §4「梦的产出不回写主库」及其例外三条。
-> 相关：[`design-write-governance.md`](./design-write-governance.md)（三态与矩阵）、[`ops-watch.md`](./ops-watch.md) §3 R8。
+> 相关：[`design-write-governance.md`](./design-write-governance.md)（三态与矩阵）、[`ops-watch.md`](./ops-watch.md) §3 R8、
+> [`design-period-artifacts.md`](./design-period-artifacts.md)（7 天保留与周期样本）。
 >
-> **2026-11-25 取代声明**：本文件 §2「模型不能比矩阵更宽」与 §3 影子期转正门槛
-> （≥95%/≥200 才放行 `--apply`）已被 [`design-data-lifecycle.md`](./design-data-lifecycle.md)
-> §6/§7 取代——候选由模型自动裁决、人工**后审核**。本文件保留判定器实现细节
-> （理由码、模型/CLI 接入、`mem batch` 回滚、数据观测）；影子期降级为**标定工具**，
-> 不再是放行门槛。改造落点见该文件 §6.3 与 §10。
+> **P4 后的实际行为**：自动 judge 由「最老 pending 满 1 天」触发（24h 冷却），
+> 子进程默认带 `--apply-reject --apply-accept`，自动 accept/reject，接受项写成
+> **未审核记忆**；accept 仍必须过提交矩阵（Conflict / Defer 保留）。人工后审核用
+> `mem review ls` / `confirm|correct|withdraw|restore`，按 `mem review rollback --model-tag` 整批回滚。
+> 本文保留判定器实现细节：理由码、模型/CLI 接入、数据观测。
 
 ## 1. 为什么是判定，不是抽取
 
@@ -18,112 +19,69 @@
 因此判定器的职责被收窄成一句：**只回答「这条要不要」，不回答「这条该怎么写」**。
 后者是蒸馏的活，混进来会让两层判据互相遮蔽。
 
-## 2. 权限边界：模型不能比矩阵更宽
+## 2. 权限边界：自动 accept 仍过提交矩阵
 
-`internal/commit/policy.go` 的矩阵已经定义了「哪些类必须人工」。判定器沿用同一组判据，
-不新造一套：
+判定器沿用 `internal/commit/policy.go` 的矩阵，不新造一套。P4 后矩阵打开
+`AllowModelAuto`，模型可以自动 accept，但授予必须经过与人工相同的 CAS、幂等键、
+证据绑定与冲突/延迟守卫：
 
-| 判据 | 模型可自动 accept | 依据 |
-|:---|:---|:---|
-| `kind ∈ {fact, task}` | 可以 | 矩阵对这些类判 `auto_commit` |
-| `kind ∈ {pitfall, preference, decision}` | 不可以，降级 `unsure` | 矩阵判 `human_accept` |
-| `scope ∈ {global, cross_project}` | 不可以，降级 `unsure` | 全局知识错了污染面最大 |
-| `project` 为空 | 不可以，降级 `unsure` | 无归属即全局 |
-| `reject` | 任何类都可以 | 否决只是筛掉噪音，内容仍留在候选表可回捞 |
+| 判据 | 行为 |
+|:---|:---|
+| `kind ∈ {fact, task}` | 通常直接 `auto_commit` |
+| `kind ∈ {pitfall, preference, decision}` | 矩阵允许时自动 accept；不允许时 `Defer`，不强行写 |
+| `scope ∈ {global, cross_project}` / `project` 为空 | 同样过矩阵；全局类错误面大，回滚优先级最高 |
+| `ActionConflict` / `ActionDefer` | 保留，不为了消灭 pending 强行写入 |
+| reject | 任何类都可自动 reject；候选与证据保留，可 `review requeue` 回捞 |
 
-**模型永远不会独占地「要」一条东西；它只能「不要」，或「问你」。** 这是 C 方案在
-「更自动化」与「推测不回写」之间的切分点：判错的代价偏向可回收的一侧。
+模型只输出结构化 verdict + 闭集理由码，不直接写库；接受项落未审核记忆，人工后审核兜底。
 
-## 3. 影子期与 P4 自动落库
+## 3. 自动裁决与落库（P4 后）
 
+```bash
+mem judge                                # 手动调试：不加 apply 只写 verdict，不改 status
+mem judge --apply-reject --apply-accept  # 自动子进程的固定 argv
 ```
-mem judge                         # 手动默认影子：只写 verdict，status 不动
-mem judge --apply-reject          # 显式落库 reject（冲突类跳过）
-mem judge --apply-reject --apply-accept  # reject + accept（accept 仍过提交矩阵）
-```
 
-- P4 起自动子进程默认带 `--apply-reject --apply-accept`；手动命令保持影子，必须显式开。
+- 自动子进程由 `judgeArgs` 固定带两个 apply；这是产品默认路径，不再需要额外授权。
 - 判定数据落 `candidates.judge_verdict` / `judge_model`（含 prompt 版本），`rationale` 记理由码。
-- accept 不直接 `CommitAccept`：走 `JudgeAutoCommit` 的 `Matrix{AllowModelAuto:true}`，
-  Defer/Conflict 只记裁决；reject 走 `JudgeReject`，写 `model_tag` 供按版本回滚。
+- accept 走 `JudgeAutoCommit` 的 `Matrix{AllowModelAuto:true}`，Defer/Conflict 只记裁决；
+  reject 走 `JudgeReject`；两者都写 `model_tag` 供按版本回滚。
+- 接受项写入 `memories` 时标记未审核，并写 `provenance.model_tag` / `prompt_hash` / `actor`；
+  即使 7 天后 `commit_decisions` 被清理，`review rollback --model-tag` 仍能按归因回滚。
 - 回滚：`mem review rollback --model-tag <judge_model>` 同时撤自动记忆与 Judge reject
   （候选回 pending），人工后续动作过的跳过。
 - 每轮只取 `judge_verdict=''` 的 pending；判定器不承担调度/GC/提交权限。
 
 ## 3.1 积压触发（配好模型后自动开，可一键关）
 
-判定走网络，不能靠「记得去跑」。挂在写侧事件末尾按阈值触发，四条闸门缺一不发。
+判定走网络，不能靠「记得去跑」。挂在写侧事件末尾按**最老 pending 年龄**触发。
 
 **开关有两层，环境变量不再是唯一入口**：
 
 | 入口 | 默认 | 作用 |
 |:---|:---|:---|
 | `model.json` 的 `auto_spawn` | 开（有模型配置时） | 三态：缺省=开，显式 `false`=关，`mode=off`=关。`mem setup` 写显式值；升级后老配置只要有可用模型就默认开 |
-| `MEM_JUDGE_SPAWN` | 未设 | 显式总闸：`1` 强制开（脚本/CI），`0` 强制关（一键关闭，GUI 宿主无法 export 时的退路）。其它值退回文件判断 |
-| `MEM_JUDGE_MIN_PENDING` | 20 | 全库**未判定**的 pending ≥ 该值才触发。取值略高于 R8 的 FAIL 线（>15），避免刚 WARN 就烧一次调用 |
+| `MEM_JUDGE_SPAWN` | 未设 | 显式总闸：`1` 强制开（脚本/CI），`0` 强制关（GUI 宿主无法 export 时的退路）。其它值退回文件判断 |
+| `MEM_JUDGE_MIN_PENDING` | 20 | **单批上限**，不再参与触发判断；一次最多判 20 条 |
+| `MEM_JUDGE_TRIGGER_AGE` | 24h | 最老未判定 pending 满该年龄才触发；非法或 ≤0 回默认，远小于 7 天保留期 |
 | `MEM_JUDGE_COOLDOWN_H` | 24 | 冷却小时数。一个会话能 Stop 几十次，没有冷却等于每轮都跑 |
 
-默认开启不等于每次 Stop 都跑：仍受 20 条 pending / 24h 冷却约束。自动子进程带
-`--apply-reject --apply-accept`；手动 `mem judge` 默认影子。`auto_spawn` 开的是
-「跑判定」，落库仍由 `JudgeReject` / `JudgeAutoCommit` 的矩阵与冲突守卫决定。
+默认开启不等于每次 Stop 都跑：仍受 24h 触发年龄 / 24h 冷却约束。20 条只是单批上限。
+`auto_spawn` 开的是「跑判定」；落库仍由 `JudgeReject` / `JudgeAutoCommit` 的矩阵与冲突守卫决定。
 
 - 只挂 `Stop` / `SessionEnd`。**读路径（PromptSubmit / SessionStart）永不触发**——判定要走网络，
   进了注入链路就直接违约。
 - 拉起后不等：`startMemProc` 是 detach 的子进程，钩子立即返回；失败写 `~/.v2mem/spawn.log`。
 - 先写 `~/.v2mem/judge-state.json`（上次拉起时间）再 spawn：宁可少跑一次，
   也不要因写状态失败而反复重跑。
-- 判定条数取阈值本身（`--limit = MEM_JUDGE_MIN_PENDING`）：一次只清一批，
-  不清空积压，避免单次调用把上下文撑爆。
+- 判定条数取 `--limit`（默认 20）：一次只清一批，避免单次调用把上下文撑爆。
 
-## 3.2 批量准出：AI 出方案，人给授权
+## 3.2 批量准出（已下线，历史）
 
-积压的成因常常是「没人点按钮」而不是「判断不了」。让 AI 读候选没问题，问题在它**不能同时拥有写库权限**：
-`cmdAccept` 把 actor 写死成 `human`，模型批量调它会被算成人工样本，一致率恒 100%，§3 的门槛直接失效。
-所以批量走三段，缺一段就退化成「提示词直接改库」：
-
-```
-mem candidates ls --status pending --policy --json > /tmp/pending.json   # 1. 只读导出
-# 2. AI 读 pending.json，写 /tmp/plan.jsonl（数据文件，不入库）
-mem batch --plan /tmp/plan.jsonl --dry-run                              # 3. 人过目
-mem batch --plan /tmp/plan.jsonl                                        #    执行一次
-mem batch --rollback <归档路径>                                          #    判错了原路退回
-```
-
-方案文件是 JSONL，字段只有三个，未知字段直接报错（防止模型把 `verdict` 当 `action` 混进来）：
-
-```json
-{"id":"e3d08eb4","action":"accept"}
-{"id":"f0971547","action":"reject","reason":"process_narrative"}
-```
-
-给 AI 的提示词可以就这几行：
-
-> 读 `/tmp/pending.json`，为每条候选给裁决：`action=human_accept` 且内容是可复用知识 → `accept`；
-> `action=defer` 或明显是过程叙述、一次性回执、纯代码/日志清单 → `reject`，`reason` 从闭集里选；
-> 拿不准的**不写进方案**，留给人。只输出 JSONL，每行 `{"id","action","reason"}`，不要解释。
-
-三条硬约束：
-
-| 约束 | 实现 | 为什么 |
-|:---|:---|:---|
-| 记账诚实 | actor 记 `human-reviewed-llm`，`JudgeStats` 只把 `actor='human'` 算人工样本 | 人批准 AI 方案是模型的回声，不能当作标定数据 |
-| 看着执行 | 任一行不可执行（非 pending、理由码非法）就整体拒绝，不半跑 | 人看到的方案与实际写库必须是同一份 |
-| 可回滚 | 执行结果归档到 `<db 目录>/plans/<时间>-*.jsonl`，内含 `memory_id` / `created_memory`；回滚只删本次新建的记忆，并带 revision 校验 | 批量越大，判错一笔的代价越大；归档之后又被裁决过的候选不按旧档撤 |
-
-注意：`mem batch` 不会让 `--apply` 的标定门槛更快达标——它省的是「逐条敲命令」，不是「证明模型判得准」。
-一致率仍要靠人独立裁决的样本来攒。
-
-清积压还有一条**不用方案文件**的近路，只覆盖否决：
-
-```bash
-mem batch --reject-judged --dry-run     # 列出「影子判 reject、仍 pending」的候选
-mem batch --reject-judged               # 执行：逐条 CommitReject，同样归档可回滚
-```
-
-它刻意不接受 accept：**模型可以自动否决，不能自动授予**。判 reject 的行本来就该出隔离区，
-移出去不影响主库，判错能原路退回；判 accept 的行要进主库，必须由人给的方案决定。
-同理 `--project P` 只能收窄范围，不能改变这条不对称。理由码沿用模型的 `rationale`
-（不在闭集内则记 `judge_rejected`），actor 仍是 `human-reviewed-llm`，不进人工标定样本。
+`mem batch` 及其 `--plan` / `--rollback` / `--reject-judged` 已下线：它的前提是
+「AI 出方案、人给授权」，与 P4 后「自动判定 + 事后复核」相反。回滚由
+`mem review rollback --model-tag` 承接；被 judge reject 的候选走单条
+`mem review requeue <candidateID>`（或 `review restore <memoryID>`）回捞重判。
 
 ## 4. 理由码是语料，不是日志
 
@@ -171,30 +129,30 @@ mem batch --reject-judged               # 执行：逐条 CommitReject，同样�
   它只登记在「已识别但不支持」里：`mem setup` 探测到会点名说明原因并给替代路径，**不写盘**。
   不做 PTY 兜底——stdout 是 ANSI 全屏，既判断不了一次回答何时结束，也无法可靠提取 JSON，
   放进来等于让 dry-run 这道唯一闸门失效。
-- **CLI 路径是 `VALUE.md` §4 例外 (a) 的降级**：隔离维度从「模型版本」变成「CLI + 模板版本」，
-  同一个 CLI 升级后可能静默换模型。所以影子期一致率必须按该 tag **分段复核**——
-  tag 变了就重新累计 ≥95%，不能拿旧 tag 的样本给新 tag 背书。
+- **CLI 路径是 `VALUE.md` §4 例外 (a) 的降级**：隔离维度从「模型版本」变成「CLI + 模板版本」。
+  同一个 CLI 升级后可能静默换模型，所以 `mem review stats` 必须按该 tag **分段看**
+  confirm/correct/withdraw 与 restore 率，不拿旧 tag 的样本给新 tag 背书。
 
 ## 6. 数据与观测
 
 | 项 | 位置 |
 |:---|:---|
 | 判定结果 | `candidates.judge_verdict` / `judge_model` / `rationale` |
-| 落库记忆 | 走 `CommitAccept`，来源仍是 `distill-accept`（可 JOIN `judge_model` 归因） |
-| 批量落库 | `commit_decisions.actor='human-reviewed-llm'`；归档在 `<db 目录>/plans/*.jsonl`，`reopen` 记撤销 |
-| 审计 | `event=candidate-judge`：`provider` / `count` / `mode`（固定影子）；批量走 `event=accept|reject`，`source=batch-plan` / `batch-judged` |
-| 巡检 | 影子期 `--stats` 的输出；pending 只随人工裁决、`mem batch` 或 GC 下降，判定器不改 status |
+| 落库记忆 | 走 `CommitAccept`，来源 `distill-accept`；`provenance` 记 `model_tag` / `prompt_hash` / `actor`，记忆标未审核 |
+| 复核 | `mem review ls` 一屏四态；`confirm\|correct\|withdraw\|restore` 记 `commit_decisions`；`review rollback --model-tag` 整批回滚 |
+| 审计 | `event=candidate-judge`：`provider` / `count` / `mode`（auto apply）；接受/拒绝落 `commit_decisions` |
+| 巡检 | `mem review stats` + pending 积压/最老年龄；judge 会改 status（accept/reject） |
 
-**R8 的口径不变**：pending 下降要么是人或批量裁决，要么是 GC 过期；判定只写痕迹，不应被当成「问题解决」。
+**R8 口径**：pending 下降可以因 judge accept/reject、人工复核或 GC 过期；判据以**最老 pending 年龄**
+为主，不再把 6/16 条当作唯一阈值（见 [`ops-watch.md`](./ops-watch.md)）。
 
 ## 7. 未做（按顺序，且都有前置条件）
 
-1. **规则沉淀**：需要 ≥50 条带理由码的裁决。现在 0 条，先攒语料。产出形态拟为
+1. **规则沉淀**：需要 ≥50 条带理由码的裁决，先攒语料。产出形态拟为
    `~/.v2mem/admission.jsonl` + dry-run 计数，转正看误杀率（分母来自抽样复核，不是 dry-run 自己）。
-2. **判定器级回滚**：`mem batch --rollback` 已能给「人授权的批量落库」兜底；仍缺
-   `mem judge --rollback <judge_model>`（按模型版本整体撤销）。后者是恢复 `--apply` 的前置——
-   按 §4 例外条款 (c)，单独放行 `--apply` 视为违约。
-3. **R8 增列**：影子准确率进 detail，需同步改 `docs/ops-watch.md` 与脚本两处。
+2. **判定器级回滚命令**：`mem review rollback --model-tag` 已能按记忆 provenance 撤销自动采纳与
+   Judge reject；仍缺独立的 `mem judge --rollback`，属便利封装，不是正确性前置。
+3. **R8 增列**：准确率进 detail，需同步改 `docs/ops-watch.md` 与脚本两处。
 
 ## 8. 已知限制
 

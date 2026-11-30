@@ -18,7 +18,7 @@ import (
 
 // reviewStateLabels 是四段的中文标题，顺序与 store.ReviewQueueStates() 一致。
 var reviewStateLabels = map[string]string{
-	store.ReviewQueuePending:     "待判定",
+	store.ReviewQueuePending:     "待判定（含模型不确定）",
 	store.ReviewQueueSummary:     "未审核摘要",
 	store.ReviewQueueQuarantined: "隔离",
 	store.ReviewQueueFailed:      "失败",
@@ -36,6 +36,8 @@ func cmdReview(args []string) error {
 		return cmdReviewAction(args[0], args[1:])
 	case "rollback":
 		return cmdReviewRollback(args[1:])
+	case "requeue":
+		return cmdReviewRequeue(args[1:])
 	case "stats":
 		return cmdReviewStats(args[1:])
 	case "help", "-h", "--help":
@@ -45,6 +47,7 @@ func cmdReview(args []string) error {
 		fmt.Println("  correct <memoryID> --content TEXT     人工修正正文（保留模型原提案）")
 		fmt.Println("  withdraw <memoryID> [--reason TEXT]  撤回（退出检索，行与证据保留）")
 		fmt.Println("  restore <memoryID>                    撤回的逆动作")
+		fmt.Println("  requeue <candidateID|前缀>...         把可回捞候选（failed / unsure / rejected）放回 pending 重判（attempt 归零、清判定痕迹）")
 		fmt.Println("  rollback --model-tag TAG [--dry-run]  按版本回滚自动记忆")
 		fmt.Println("  stats [--judge]                      按版本标定统计（只读，阈值只提示；--judge 看判定器维度）")
 		return nil
@@ -317,6 +320,9 @@ func reviewDecision(it store.ReviewItem) string {
 	if it.Actor != "" || it.Action != "" {
 		parts = append(parts, "裁决 "+it.Actor+"/"+it.Action)
 	}
+	if it.JudgeVerdict != "" {
+		parts = append(parts, "初判 "+it.JudgeVerdict)
+	}
 	if it.Status == store.ReviewQueueFailed && it.Attempt > 0 {
 		parts = append(parts, fmt.Sprintf("attempt %d", it.Attempt))
 	}
@@ -343,4 +349,87 @@ func ageText(sec int64) string {
 	default:
 		return fmt.Sprintf("%d 天", sec/86400)
 	}
+}
+
+// cmdReviewRequeue 把可回捞候选放回 pending，供修好上游或人工反悔后重判。
+//
+// 单条 <id> 依次尝试 failed / unsure / rejected（store 判定并给出当前状态）；
+// 为什么需要 --all-failed：failed 常常是「整批一次坏输出」造成的（CLI 认证失效、
+// 模板漂移），逐条敲 ID 不现实。--all-failed 只处理 failed：批量放开 rejected
+// 会让「一次手滑撤掉一批」变成一次 requeue 就全部复活。
+func cmdReviewRequeue(args []string) error {
+	var c common
+	fs := flag.NewFlagSet("review requeue", flag.ContinueOnError)
+	c.register(fs)
+	allFailed := fs.Bool("all-failed", false, "把当前全部 failed 候选放回 pending")
+	positional, flagArgs := splitLeadingArgs(args)
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	positional = append(positional, fs.Args()...)
+
+	st, err := store.Open(c.db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	type requeueItem struct {
+		ID      string `json:"id"`
+		Project string `json:"project,omitempty"`
+		OK      bool   `json:"ok"`
+		Error   string `json:"error,omitempty"`
+	}
+	var items []requeueItem
+
+	// 目标集合：显式 ID/前缀优先；没有位置参数才允许 --all-failed，避免误把
+	// 一个手滑的空参数当成「全部」。
+	targets := positional
+	if len(targets) == 0 {
+		if !*allFailed {
+			return errors.New("缺少候选 id，用法: mem review requeue <candidateID|前缀>... 或 --all-failed")
+		}
+		failed, err := st.ListFailedCandidates(0)
+		if err != nil {
+			return err
+		}
+		for _, f := range failed {
+			targets = append(targets, f.ID)
+		}
+		if len(targets) == 0 {
+			fmt.Println("review requeue: 没有 failed 候选")
+			return nil
+		}
+	}
+
+	failedN := 0
+	for _, t := range targets {
+		cand, err := st.RequeueCandidate(t)
+		if err != nil {
+			items = append(items, requeueItem{ID: t, Error: err.Error()})
+			continue
+		}
+		failedN++
+		items = append(items, requeueItem{ID: cand.ID, Project: cand.Project, OK: true})
+	}
+
+	if c.json {
+		return printJSON(map[string]any{
+			"requeued": failedN,
+			"failed":   len(items) - failedN,
+			"items":    items,
+		})
+	}
+	for _, it := range items {
+		if it.OK {
+			fmt.Printf("已放回 pending %s  [%s]\n", shortID(it.ID), it.Project)
+		} else {
+			fmt.Printf("跳过 %s：%s\n", it.ID, it.Error)
+		}
+	}
+	fmt.Printf("合计：放回 %d 条，跳过 %d 条\n", failedN, len(items)-failedN)
+	if failedN == 0 && len(items) > 0 {
+		return errors.New("没有候选被放回，见上方原因")
+	}
+	return nil
 }
