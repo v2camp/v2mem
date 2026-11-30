@@ -2,11 +2,12 @@ package main
 
 // mem repair —— 数据面修复入口。
 //
-// 两个子命令：
+// 三个子命令：
 //   - evidence：给记忆补证据链。历史缺口（规则蒸馏路径的候选只写 obs_ids_json）
 //     已经落进库里，代码修好只保证新数据不再断链，存量得显式修一次；
 //   - snapshot：把记忆的证据复制成 memsnap 快照段，让观测/旧段回收后证据链仍可读。
-//     同样幂等，换机、导入旧库后可用批量/全量形态一条命令收敛。
+//     同样幂等，换机、导入旧库后可用批量/全量形态一条命令收敛；
+//   - content：把过程叙述型记忆提炼成可执行规则，改写前归档，可按 tag 回滚。
 
 import (
 	"flag"
@@ -25,13 +26,15 @@ const repairAllThreshold = 100
 
 func cmdRepair(args []string) error {
 	if len(args) == 0 {
-		return usageError{msg: "缺少子命令，用法: mem repair <evidence|snapshot> [id...] [--all] [--dry-run]"}
+		return usageError{msg: "缺少子命令，用法: mem repair <evidence|snapshot|content> [id...] [选项]；详见 mem repair help"}
 	}
 	switch args[0] {
 	case "evidence":
 		return cmdRepairEvidence(args[1:])
 	case "snapshot":
 		return cmdRepairSnapshot(args[1:])
+	case "content":
+		return cmdRepairContent(args[1:])
 	case "help", "-h", "--help":
 		fmt.Println("用法: mem repair <子命令> [选项]")
 		fmt.Println("  evidence [id...] [--all] [--dry-run] [--json]")
@@ -42,6 +45,10 @@ func cmdRepair(args []string) error {
 		fmt.Println("      为记忆复制证据快照（幂等）：传 id 快照单条或批量，--all 快照全部；")
 		fmt.Printf("      不带参数时，库内少于 %d 条有证据的记忆按全量执行，否则要求显式 --all。\n", repairAllThreshold)
 		fmt.Println("      --dry-run 只预演哪些记忆待快照，不写盘不写库。")
+		fmt.Println("  content [id...] [--filter=narrative|overlong|all] [--dry-run|--preview] [--json]")
+		fmt.Println("      用模型把过程叙述提炼成「触发场景 → 判断依据 → 处置」；")
+		fmt.Println("      --dry-run 只列候选；--preview 出 before/after；默认改写并归档到 <db 目录>/enhance/。")
+		fmt.Println("      --rollback <tag|file> [--dry-run] 按归档逐条校验后还原。")
 		return nil
 	default:
 		return usageError{msg: fmt.Sprintf("未知子命令 %q，用法见 mem repair help", args[0])}

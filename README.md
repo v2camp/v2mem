@@ -215,6 +215,7 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 · `mem eval write --session <文件> [--gold 文件]`（记录是否准：漏记/多记/疑似碎片）
 · `mem eval activity [--scope period\|task\|session] [--since D] [--session S] [--project P] [--top N]`
 （**用量视图**：一段时间/会话/任务内的读/写活动 + 空命中查询 + 四态结论。任务收尾由此产出，写进 `.mem/report.md`）
+· `scripts/eval-prod-gate.sh [--db 路径] [--json]`（低频准出对账门禁，周级/灰度签字时跑、不进 12h 巡检：包装 `mem eval flow --profile=prod --json`，汇总 G8–G12 + manual_rate（诊断项）；eval flow 业务只读但 store.Open 有元数据写副作用（建表 / db_meta.written_by / mem_sigs），故复制 mem.db/-wal/-shm 到临时副本运行、退出即清理，绝不写生产库；G7 红须先排除 run_id/last_run_id 恒空的已知假红）
 
 **同义词词库**：`mem lexicon init --project <X> [--terms "词A,词B"]`（从该工程记忆提取同义词写入 `synonyms.txt`：以既有检索为
 "行为 oracle"算命中集、按 Jaccard 相似度聚簇，泛词护栏 + `[0.40,0.5)` 复核区间防止跨概念误合；`--dry-run` 只预览不写）
@@ -283,6 +284,7 @@ MCP 的检索与写入和 CLI 共享审计埋点，会一并计入 `mem eval act
 | [`docs/design-admission.md`](./docs/design-admission.md) | 所有者 / 开发者 | **准入判定**：判定器实现（理由码、模型/CLI 接入、批量回滚）；事前门槛已由 `design-data-lifecycle` §6 取代，影子期降级为标定工具 |
 | [`docs/design-data-lifecycle.md`](./docs/design-data-lifecycle.md) | 所有者 / 开发者 | **数据动线与统一维护**：准入→准出唯一证据流、`mem maintain`、Harness 唤醒拓扑、处理 SLA、模型自动裁决 + 人工后审核、引用保护与终态出口、命令面简化、P0–P4 实施顺序（改生命周期/GC/提交矩阵/命令面前先读） |
 | [`docs/superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md`](./docs/superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md) | 所有者 / 开发者 | **证据生命周期重构规格（v2）**：观测按龄回收、记忆证据复用归档道做快照段、guard 净删两处（改 GC 或证据链前先读） |
+| [`docs/design-content-enhance.md`](./docs/design-content-enhance.md) | 所有者 / 开发者 | **正文提炼**：`mem repair content` 的选择器、enhance-v2 提示词、改写写路径与状态语义、归档与按 tag 回滚、`VALUE.md` 例外三条件与未决（改 `repair content` 前先读） |
 | [`docs/design-eval-flows.md`](./docs/design-eval-flows.md) | 开发者 | **动线级 e2e 评测（TDD）**：准出率 100% 与严密度口径、U1–U8 用户动线矩阵、逐跳内容流转 case、账本对账形态、随 P 阶段交付节奏 |
 | [`docs/acceptance-automation.md`](./docs/acceptance-automation.md) | 所有者 / 开发者 | **自动化闭环多波验收**：maintain 自动裁决、scope、eval prod 剖面、`--stage`、detach、cursor 回收的实测证据、灰度指标与未决项 |
 | [`docs/design-write-batch.md`](./docs/design-write-batch.md) | 所有者 / 开发者 | **写侧延迟治本**：批量归档方案 B 的实证依据、契约核查、账本/幂等设计与分阶段落地和转正（改 `writeArchive` 前先读） |
