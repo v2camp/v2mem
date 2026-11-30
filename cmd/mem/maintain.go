@@ -51,26 +51,28 @@ const (
 )
 
 // 维护阶段（S15）：`--stage` 只决定「本次跑哪些阶段」，默认 proposal。
-// 执行顺序固定为 proposal → adjudicate → consolidate → gc，与书写顺序无关。
+// 执行顺序固定为 proposal → adjudicate → consolidate → snapshot → gc，与书写顺序无关。
 const (
 	maintainStageProposal    = "proposal"
 	maintainStageAdjudicate  = "adjudicate"
 	maintainStageConsolidate = "consolidate"
+	maintainStageSnapshot    = "snapshot"
 	maintainStageGC          = "gc"
 	maintainStageAll         = "all"
 )
 
 // maintainStageOrder 是唯一允许的执行顺序：依赖关系（裁决要在候选之后、
-// GC 要在归并之后）都编码在这里，不让调用方自己拼顺序。
+// 快照要在归并之后、GC 要在快照之后）都编码在这里，不让调用方自己拼顺序。
 var maintainStageOrder = []string{
-	maintainStageProposal, maintainStageAdjudicate, maintainStageConsolidate, maintainStageGC,
+	maintainStageProposal, maintainStageAdjudicate, maintainStageConsolidate,
+	maintainStageSnapshot, maintainStageGC,
 }
 
 // parseMaintainStages 把 `--stage` 规整成固定顺序的阶段列表。
 //
 // 规则：
 //   - 默认 / 空值 = proposal；逗号可多选，去重后按 maintainStageOrder 输出；
-//   - all = proposal + consolidate + gc，显式 opt-in；开启 --model-auto 时追加 adjudicate；
+//   - all = proposal + consolidate + snapshot + gc，显式 opt-in；开启 --model-auto 时追加 adjudicate；
 //   - 含 proposal 时，--model-auto 在它之后追加 adjudicate（默认路径行为不变）；
 //   - 显式点名 adjudicate 必须同时给 --model-auto，否则是用例错误——单跑裁决没有
 //     「本轮 Bundle」可裁，必须由用户显式确认归因与范围。
@@ -85,20 +87,22 @@ func parseMaintainStages(spec string, modelAuto bool) ([]string, error) {
 		name := strings.ToLower(strings.TrimSpace(raw))
 		switch name {
 		case "":
-			return nil, fmt.Errorf("--stage 含空值（%q），用法：proposal|adjudicate|consolidate|gc|all", spec)
+			return nil, fmt.Errorf("--stage 含空值（%q），用法：proposal|adjudicate|consolidate|snapshot|gc|all", spec)
 		case maintainStageAll:
 			all = true
 			want[maintainStageProposal] = true
 			want[maintainStageConsolidate] = true
+			want[maintainStageSnapshot] = true
 			want[maintainStageGC] = true
-		case maintainStageProposal, maintainStageAdjudicate, maintainStageConsolidate, maintainStageGC:
+		case maintainStageProposal, maintainStageAdjudicate, maintainStageConsolidate,
+			maintainStageSnapshot, maintainStageGC:
 			want[name] = true
 		default:
-			return nil, fmt.Errorf("--stage 只支持 proposal|adjudicate|consolidate|gc|all，got %q", raw)
+			return nil, fmt.Errorf("--stage 只支持 proposal|adjudicate|consolidate|snapshot|gc|all，got %q", raw)
 		}
 	}
 	if all && len(parts) > 1 {
-		return nil, errors.New("--stage=all 不能与其他阶段同用（它已包含 proposal/consolidate/gc）")
+		return nil, errors.New("--stage=all 不能与其他阶段同用（它已包含 proposal/consolidate/snapshot/gc）")
 	}
 	if want[maintainStageProposal] && modelAuto {
 		// proposal 之后的追加动作：显式 --stage 与默认路径共用同一条规则。
@@ -126,7 +130,8 @@ func hasMaintainStage(stages []string, name string) bool {
 }
 
 // maintainStageReport 是单个阶段的账目。status: ok|error|skipped。
-// counts 的键随阶段而定（proposal: processed/ok/…；gc: plans/backups/…）。
+// counts 的键随阶段而定（proposal: processed/ok/…；snapshot: scanned/snapshotted/…；
+// gc: plans/backups/…）。
 type maintainStageReport struct {
 	Name   string         `json:"name"`
 	Status string         `json:"status"`
@@ -207,7 +212,7 @@ func cmdMaintain(args []string) (retErr error) {
 	adjudicateScope := fs.String("adjudicate-scope", maintainAdjudicateThisRun, "裁决范围：this-run（只本轮 Bundle）| all（全部 pending）")
 	maxAdjudications := fs.Int("max-adjudications", maintainDefaultMaxAdjudications, "单次最多裁决多少条候选")
 	// S15：阶段选择。默认 proposal（与历史行为一致）；逗号可多选，顺序固定。
-	stageSpec := fs.String("stage", maintainStageProposal, "阶段：proposal|adjudicate|consolidate|gc|all（默认 proposal；逗号可多选）")
+	stageSpec := fs.String("stage", maintainStageProposal, "阶段：proposal|adjudicate|consolidate|snapshot|gc|all（默认 proposal；逗号可多选）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -254,8 +259,8 @@ func cmdMaintain(args []string) (retErr error) {
 		}
 	}()
 
-	// 只有 proposal/adjudicate 需要模型来源；consolidate/gc 单跑时不为无关的
-	// model.json 买单（配置坏了也不该挡住纯文件回收）。
+	// 只有 proposal/adjudicate 需要模型来源；consolidate/snapshot/gc 单跑时不为无关的
+	// model.json 买单（配置坏了也不该挡住纯文件回收与快照复制）。
 	var tag string
 	var runner *proposal.Runner
 	if runProposal || runAdjudicate {
@@ -352,6 +357,21 @@ func cmdMaintain(args []string) (retErr error) {
 				entry.Counts = map[string]int{
 					"scanned": cres.Result.Scanned, "groups": cres.Result.Groups,
 					"superseded": cres.Result.Superseded,
+				}
+			}
+		case maintainStageSnapshot:
+			ev := evidence.New(st)
+			var srep *evidence.SnapshotReport
+			srep, serr = ev.SnapshotMemories(nil, true, *dry)
+			if srep != nil {
+				// 与 consolidate 一致：没有可处理的记忆就标 skipped，
+				// 让「跑了但无事可做」与「真的快照了 0 条」可区分。
+				if srep.Scanned == 0 {
+					entry.Status = "skipped"
+				}
+				entry.Counts = map[string]int{
+					"scanned": srep.Scanned, "snapshotted": srep.Snapshotted,
+					"skipped": srep.Skipped, "failed": srep.Failed, "records": srep.Records,
 				}
 			}
 		case maintainStageGC:
@@ -709,6 +729,9 @@ func printMaintainStage(s maintainStageReport) {
 			fmt.Printf("阶段 consolidate %s：扫描 %d 簇 %d 取代 %d\n",
 				s.Status, c["scanned"], c["groups"], c["superseded"])
 		}
+	case maintainStageSnapshot:
+		fmt.Printf("阶段 snapshot %s：扫描 %d 条，快照 %d 条（%d 条证据），跳过 %d，失败 %d\n",
+			s.Status, c["scanned"], c["snapshotted"], c["records"], c["skipped"], c["failed"])
 	case maintainStageGC:
 		fmt.Printf("阶段 gc %s：文件 plans %d / backup %d / spawn 轮转 %d / spool %d / cursor 报数 %d；库侧候选 过期 %d 删 %d，Bundle %d，决策 %d\n",
 			s.Status, c["plans"], c["backups"], c["spawn_rotated"], c["spool_tmp"],

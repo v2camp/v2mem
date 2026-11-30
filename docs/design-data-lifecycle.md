@@ -83,14 +83,14 @@ candidates: pending
 
 | 终态 | 保留策略 | 出口 |
 |:---|:---|:---|
-| `rejected` | 带理由码与证据引用保留（拟 90 天），到期随候选 GC | 可回捞查询 |
+| `rejected` | 理由码与证据引用（账行）保留 90 天；原文受 30 天观测窗口约束，超期可丢（见 [快照规格](./superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md)） | 可回捞查询 |
 | `quarantined` | 不自动重放；人工确认修复后显式重新加入 | 人工 |
 | `failed` | 重试队列内有限退避；超限转 quarantined | 自动→人工 |
 | `withdrawn` | 保留模型原提案与撤回原因，供提示词改进统计 | 按版本统计 |
 | 完成 Bundle（ok/noop） | 有保留期后回收（现状 ok/noop 无删除——补出口） | 完成账 |
 | `commit_decisions` | 保留最近窗口 + 必要幂等键，分级回收（现状无 GC——补出口） | 幂等 |
 | `plans/*.jsonl` | 回滚凭证，与候选/决策账一致的回滚保留期 | 回滚 |
-| 最终记忆及其有效证据 | 按记忆生命周期保留；豁免 15 天 | 记忆 GC |
+| 最终记忆及其有效证据 | 按记忆生命周期保留；原文由快照段承载（豁免 15 天） | 记忆 GC |
 
 ---
 
@@ -343,21 +343,21 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 
 ### 8.1 顺序铁律（P0）
 
-**生产回读证明 → 全量引用保护 → 破坏性 GC 前备份 → 才允许扩大自动物理 GC。**
+**生产回读证明 → 破坏性 GC 前备份 → 才允许扩大自动物理 GC；引用保护只剩一条红线。**
 
-1. **生产回读证明**：归档现状是「写入 + 删除能力存在，生产回读不完整」——
-   `ReadArchiveRecord`/`RefHealth` 只有测试在用。先补**生产级**按 `raw_ref` 读回 + 校验
-   `archive_hash` 的入口，证明能读回之前不扩大自动 GC。
-2. **全量引用保护**（GC 前必须检查的集合）：pending 候选、`candidate_evidence`、
-   未消费 Bundle、未 Bundle 化活跃序号范围、最终记忆、`memory_evidence.archive_hash`、
-   `plans/` 回滚凭证、（现状缺口）`edges` 对端指向 candidate 的孤边。
+1. **生产回读证明**（已实现）：每轮 GC 先对全部保留集逐段 `VerifyRef`，任一失败即整轮拒删；
+   `GCEvidenceBackup` 带备份 + manifest。
+2. **唯一红线 `memory_evidence.archive_hash`**：记忆原文由快照段承载（`memsnap:<memory_id>`
+   合成源，见 [`证据生命周期重构 v2`](./superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md)）。
+   观测、候选、Bundle、未发窗范围都**不再**保护归档：观测按 30 天 + 5 万条上限回收，
+   归档失去引用即成孤儿，随下一轮 `GCEvidence` 回收；`plans/` 回滚凭证与 `edges` 孤边仍按 §8.2 处理。
 3. **破坏性 GC 前备份**：`backup/` 统一保留代数/年龄，删除前确认新备份有效。
 
 ### 8.2 各类出口（P3）
 
 | 对象 | 改造 |
 |:---|:---|
-| 观测 / 归档 | 单证据流后按引用图 GC；补活跃范围与 memory 引用保护 |
+| 观测 / 归档 | 观测按 30 天 + 5 万条回收；归档只由 `memory_evidence.archive_hash` 保护 |
 | 完成 Bundle（ok/noop） | 有界保留后回收；`quarantined` 补生产入口；坏头有界重试 + 隔离 |
 | `commit_decisions` | 保留最近窗口 + 幂等键，分级回收 |
 | `read_traces` / items | 自动维护调用现有 GC，修正「活跃会话」判断；随父表统一保留 |
@@ -378,13 +378,13 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 
 | 组 | 对象 | 现状问题 | 改造 |
 |:---|:---|:---|:---|
-| 证据链 | `observations` | 双消费者、双水位；GC 引用保护不足 | 单证据流；先保护再自动 GC |
+| 证据链 | `observations` | 双消费者、双水位；`obsRefGuard` 把表钉死 | 单证据流；删 `obsRefGuard`，按 30 天 + 5 万条回收 |
 | 证据链 | `evidence_sources`（55 源全部积压） | 无自动持续 drain | Proposal 独占消费进度；按源公平调度 |
-| 证据链 | `evidence_archives` | 生产回读不完整；活跃范围可能被 GC | §8.1 回读证明 + 引用保护 |
+| 证据链 | `evidence_archives` | 回读已实现；五类引用保护过宽 | 只钉 `memory_evidence.archive_hash`（§8.1） |
 | 证据链 | `evidence_bundles` | ok/noop 无删除；quarantined 无入口；坏头阻塞 | 有界重试、隔离、完成账回收、健康源继续 |
 | 证据链 | `evidence_bundle_items` | 出口被 Bundle 阻断 | 随完成 Bundle 保留期回收 |
 | 候选链 | `candidates` | 无自动 accept；rejected 永不删 | §6 自动裁决；终态保留 |
-| 候选链 | `candidate_evidence` | rejected 候选使其永存；观测 GC 不检查它 | 并入统一引用图 |
+| 候选链 | `candidate_evidence` | rejected 候选使其永存 | 随候选 90 天窗口回收；不再保护归档 |
 | 候选链 | `commit_decisions` | 无 GC、无查询出口 | §8.2 |
 | 候选链 | `plans/*.jsonl` | 无保留期 | 与回滚保留期一致 |
 | 记忆链 | `memories` / `tags` / `fts_mem` / `mem_sigs` | 派生闭环完好 | 无需独立产线；显式直写口径见 §6.4 |
@@ -405,7 +405,7 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 **P0 — 防数据损失 + 权威同步**（没有这步，后面的自动化都在裸奔）：
 
 1. 生产级归档回读与校验入口（§8.1）；
-2. 全量引用保护（含 edges 对端、candidate_evidence、未消费范围）；
+2. 引用保护收敛到 `memory_evidence.archive_hash`（`edges` 对端仍防孤边）；
 3. 破坏性 GC 前备份；拆分 R15 的状态迁移与物理删除（归 maintain）；
 4. 巡检 / 维护分离：巡检正文零写子命令（S3 已删 `--no-gc`），写侧维护单独授权；
 5. 最老积压指标（§3 统一暴露）；

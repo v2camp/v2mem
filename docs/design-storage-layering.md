@@ -101,13 +101,24 @@ v2mem 已经在做这件事，本文是收敛与补全，不是另起一套：
 
 `RefHealth`（文件存在 + hash 匹配 + `#seq` 可定位）P0 已提供只读骨架，不改库；巡检判据沿用 [`ops-watch.md`](./ops-watch.md)，P0 不新增 R 编号。孤儿文件 GC（无引用且超保留期）；备份顺序：冻结写 → `mem.db` 一致性备份 → 复制 JSONL 目录 → 恢复写。观测层也可接受最终一致。
 
+### 5.6 记忆证据快照段（2026-11-27）
+
+- **一条记忆 = 一个合成源 = 一段 = 一行账**：`evidence_sources.id = memsnap:<memory_id>`，
+  `kind=snapshot`，`generation=1`，`from_seq=1`，`to_seq=raw_count=记录数`。
+- **标成已消费**：`cursor_seq = last_seq = raw_count`。快照段不进 Bundle、不计「未消费证据」
+  （`mem stats` / `mem backlog` 按 `memsnap:` 前缀排除）。
+- **复用归档道**：文件仍是 `evidence/archives/<sha256>.jsonl.gz`（`writeArchiveRecords`），
+  不新增目录、不新增格式；`memory_evidence.archive_hash` 是唯一的钉住引用。
+- 记忆 `forget` 后段失去引用，随下一轮 `GCEvidence` 回收；合成源由 `DeleteEmptyEvidenceSources` 清。
+- 设计与取舍见 [`证据生命周期重构 v2`](./superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md) §4。
+
 ## 6. 目录布局（沿用现有 `~/.v2mem/`）
 
 ```
 ~/.v2mem/
 ├── mem.db                     唯一查询源（状态 / 约束 / 引用 / 计数）
 ├── audit.jsonl                派生审计日志（已有）
-├── evidence/                  归档 Raw，gzip JSONL（已有）
+├── evidence/                  归档 Raw，gzip JSONL（已有；快照段复用 `archives/`）
 ├── spool/                     写入失败补偿（已有）
 ├── content/YYYY/MM/DD/        新增：外置的知识内容，不可变
 │   └── observations.jsonl.gz
@@ -129,7 +140,7 @@ v2mem 已经在做这件事，本文是收敛与补全，不是另起一套：
 
 **非目标**：不删观测行或归档来降耗时（[`design-write-batch.md`](./design-write-batch.md) 已明确）、不改 `mem.db` 的查询源地位、不引入常驻进程（[`VALUE.md`](./VALUE.md) §4 红线）、不改 `kind` 枚举。
 
-> 现状（2026-11-26，S13）：终态保留出口已由 `mem gc --retention` 落地（rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账 / 文件侧轮转），但它只清库内账行与文件凭证，**不删 evidence 归档文件**——本设计的「归档只增不减」口径不变。
+> 现状（2026-11-26，S13）：终态保留出口已由 `mem gc --retention` 落地（rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账 / 文件侧轮转），但它只清库内账行与文件凭证，不删 evidence 归档文件；归档文件仍只由 `GCEvidence` 按引用回收（快照段是普通归档文件，见 §5.6）。
 
 ## 8. 决策（2026-11-23 拍板；§8-2 于 2026-11-24 重开）
 

@@ -70,9 +70,9 @@ type Record struct {
 	// 「一个窗口 3257 行观测只对应 3 个 obs-append」这种脱钩在审计里看不出来，
 	// R5 的「≥1」也就永远 PASS。obs-append 不重复携带，避免按事件求和双计。
 	Rows int `json:"rows"`
-	// Batch 表示本次 Stop 的 transcript 补写是否走了批量归档路径（MEM_EVIDENCE_BATCH）。
-	// 灰度开关是否真的传到了 hook 进程，过去只能靠 ps 查宿主环境推断；
-	// 写进事件才是每个窗口自带的事实。
+	// Batch 表示本次 Stop 的 transcript 补写是否走了批量归档路径。
+	// 批量自 2026-11-27 起默认开启；显式 MEM_EVIDENCE_BATCH=0 回滚到逐条时
+	// 该字段为 false。写进事件才能让每个窗口自带「实际走了哪条路径」的事实。
 	Batch bool `json:"batch"`
 	// OpenMS / SearchMS 是读侧 MS 的两个分段：开库、检索+渲染。
 	// 只记总耗时无法区分「检索变慢了」与「开库/进程启动变慢了」——

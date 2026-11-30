@@ -13,7 +13,7 @@ import (
 const (
 	// BundleTerminalRetention 是 ok/noop 完成 Bundle 的有界保留期（§2.2「有保留期后回收」）。
 	// 30 天：完成账只需撑过回捞/对账窗口，不是证据本身；删 Bundle 不动任何归档字节，
-	// 归档段仍由 archiveRefGuard 的观测/记忆/候选/活跃范围几条独立保护。
+	// 归档段去留只由 memory_evidence.archive_hash 决定（archiveRefGuard 唯一红线）。
 	// 常量化是为了让 R15 与巡检口径有单一出处，不许散落成魔法数。
 	BundleTerminalRetention = 30 * 24 * time.Hour
 	// DecisionRetention 是孤立决策账的保留窗口，与候选 GC 的 90 天对齐。
