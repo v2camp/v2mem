@@ -410,6 +410,21 @@ func (s *Store) ListUnjudgedCandidates(project string, limit int) ([]Candidate, 
 	return s.queryCandidates(q, args...)
 }
 
+// ListFailedCandidates 取出 failed 候选（最老的在前），供人工批量 requeue。
+//
+// 只出 failed：quarantined 已到重试上限，解除隔离要先复核根因；accepted/rejected
+// 有裁决，回退走 rollback。limit<=0 表示不限量——调用方是「清空重试队列」的运维命令，
+// 分批反而会让人以为还有剩余。
+func (s *Store) ListFailedCandidates(limit int) ([]Candidate, error) {
+	q := candidateSelect + ` WHERE status = 'failed' ORDER BY created_at ASC, id ASC`
+	var args []any
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	return s.queryCandidates(q, args...)
+}
+
 // CountPendingByProject 统计指定工程仍在 pending 的候选数，供 SessionStart
 // 注入「本工程还有几条没裁决」的提示用。
 //

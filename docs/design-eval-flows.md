@@ -82,8 +82,9 @@ ID 与 `mem eval flow` 输出一一对应；改口径必须同步 `internal/eval
 > 实现见 `internal/eval/legacy.go` 与 `CheckFlowWithOptions`。
 
 > **S10a 口径变更（G9 / G12）**：
-> - **G9**：`failed` / `quarantined` / `withdrawn` 不是裁决驱动的状态（`failed` 在重试队列、
->   `quarantined` / `withdrawn` 是明确终态），要求它们也配 accept/reject 裁决只会逼实现
+> - **G9**：`failed` / `quarantined` / `withdrawn` 不是裁决驱动的状态（`failed` 在重试队列，
+>   合法出口是 `mem review requeue`：attempt 归零、清判定痕迹、revision+1 并记一次 `reopen`，
+>   回到 pending 重判；`quarantined` / `withdrawn` 是明确终态），要求它们也配 accept/reject 裁决只会逼实现
 >   为过闸伪造一条裁决；`pending` 的「已有终态裁决」只看**最近一次 `reopen` 之后**——
 >   `mem batch --rollback` 退回 pending 时历史裁决合法留账，旧口径会把每个回滚过的候选判红。
 > - **G12**：终态集合补 `quarantined` / `withdrawn`；`failed` **不**计终态（还在重试队列里，

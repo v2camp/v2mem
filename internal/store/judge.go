@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/v2camp/v2mem/internal/commit"
 )
 
 // 准入判定（docs/design-admission.md）。
@@ -204,4 +206,62 @@ func (s *Store) MarkJudgeInvalidOutput(id, reason string) (string, error) {
 		return nil
 	})
 	return final, err
+}
+
+// RequeueFailedCandidate 把 failed 候选放回 pending，供人工在修好上游（模型认证、网络、
+// 提示词/模板漂移）后重判，而不是只能等 R15 TTL 过期。
+//
+// 边界（为什么只放 failed，不放 quarantined）：
+//   - failed 按 docs/design-eval-flows.md §3.3 本就属于「还在重试队列里」的非终态；
+//     此前它没有回到 pending 的合法路径，等于把「可重试」变成了事实终态——
+//     一次整批非法输出（如 CLI 未认证返回空）就会把一批正常候选钉死。
+//   - quarantined 是人工确认后的隔离终态（attempt 已到 JudgeInvalidRetryLimit），
+//     解除隔离要连同根因一起复核，不能用一个通用 requeue 顺手放开。
+//   - accepted/rejected/expired 有明确裁决，回退走 mem review rollback（会删记忆、记 reopen），
+//     语义与这里不同，不复用。
+//
+// 副作用都写在同一事务里，保证「状态回到 pending」与「痕迹被清」不出现半截：
+// attempt 归零（重新给满重试预算）、judge_verdict/judge_model/judge_reason 清空
+// （否则 judge 的「只取未判」会跳过它，requeue 等于白做）、decided_at 清空、
+// revision+1（并发裁决过的行靠 CAS 落败，不覆盖别人的新决定）、
+// 并记一笔 reopen 裁决，让「为什么又回到 pending」可追溯。
+func (s *Store) RequeueFailedCandidate(idOrPrefix string) (*Candidate, error) {
+	view, err := s.ResolveCandidate(idOrPrefix)
+	if err != nil {
+		return nil, err
+	}
+	err = s.withImmediateTx(func(ctx context.Context, q sqlQuerier) error {
+		res, err := q.ExecContext(ctx, `UPDATE candidates
+			SET status = 'pending', decided_at = NULL, status_reason = '',
+			    attempt = 0, judge_verdict = '', judge_model = '', judge_reason = '',
+			    revision = revision + 1
+			WHERE id = ? AND status = 'failed' AND revision = ?`,
+			view.ID, view.Revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			// 区分「不是 failed」与「revision 被并发推进」：两者的处置完全不同。
+			var cur string
+			if scanErr := q.QueryRowContext(ctx,
+				`SELECT status FROM candidates WHERE id = ?`, view.ID).Scan(&cur); scanErr != nil {
+				return scanErr
+			}
+			if cur != "failed" {
+				return fmt.Errorf("%w: 候选 %s 状态为 %s，只有 failed 可以 requeue",
+					ErrCandidateClosed, view.ID, cur)
+			}
+			return fmt.Errorf("%w: 候选 %s 在 requeue 期间被并发修改", ErrRevisionConflict, view.ID)
+		}
+		return recordDecision(ctx, q, view.ID, view.Revision, "",
+			commit.ActionReopen, commit.ActorHuman, []string{"requeue_failed"}, "", "", false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.candidateByID(view.ID)
 }
