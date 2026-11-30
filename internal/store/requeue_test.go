@@ -169,6 +169,107 @@ func TestRequeueFailedCandidateRecordsReopenDecision(t *testing.T) {
 	}
 }
 
+// RequeueCandidate 覆盖 unsure：模型拿不定主意时，pending 候选要能被人工放回重判，
+// 且 judge_* 痕迹必须清空，否则 judge 的「只取未判」会直接跳过。
+func TestRequeueCandidateUnsureRejudgeable(t *testing.T) {
+	s := newTestStore(t)
+	c := newCandidate(t, s, "fact", "p", "模型不确定、需要重判的候选")
+	if err := s.MarkJudgeVerdict(c.Candidate.ID, "unsure", "m@v1", "证据不足"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+
+	// unsure 应先在 pending 段可见（模型不确定不等于没进队列）。
+	q, err := s.ListReviewQueue(ReviewQueuePending, 10)
+	if err != nil {
+		t.Fatalf("ListReviewQueue: %v", err)
+	}
+	if len(q.States[ReviewQueuePending]) != 1 || q.States[ReviewQueuePending][0].JudgeVerdict != "unsure" {
+		t.Fatalf("unsure 候选应出现在 pending 且带初判，got %+v", q.States[ReviewQueuePending])
+	}
+
+	got, err := s.RequeueCandidate(c.Candidate.ID)
+	if err != nil {
+		t.Fatalf("RequeueCandidate: %v", err)
+	}
+	if got.Status != "pending" {
+		t.Fatalf("status 应回到 pending，got %s", got.Status)
+	}
+	var verdict, model, reason string
+	if err := s.db.QueryRow(`SELECT judge_verdict, judge_model, judge_reason
+		FROM candidates WHERE id = ?`, c.Candidate.ID).Scan(&verdict, &model, &reason); err != nil {
+		t.Fatalf("查 judge 痕迹: %v", err)
+	}
+	if verdict != "" || model != "" || reason != "" {
+		t.Fatalf("requeue 应清空 judge 痕迹，got %q/%q/%q", verdict, model, reason)
+	}
+	list, err := s.ListUnjudgedCandidates("", 10)
+	if err != nil {
+		t.Fatalf("ListUnjudgedCandidates: %v", err)
+	}
+	found := false
+	for _, cand := range list {
+		if cand.ID == c.Candidate.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("requeue 后 judge 应能重新取到 unsure 候选")
+	}
+	decisions, err := s.CommitDecisions(c.Candidate.ID)
+	if err != nil {
+		t.Fatalf("CommitDecisions: %v", err)
+	}
+	if len(decisions) != 1 || decisions[0].Action != "reopen" || decisions[0].Actor != "human" ||
+		len(decisions[0].ReasonCodes) != 1 || decisions[0].ReasonCodes[0] != "requeue_unsure" {
+		t.Fatalf("应记一条 requeue_unsure 的 reopen 裁决，got %+v", decisions)
+	}
+}
+
+// RequeueCandidate 覆盖 rejected：被 judge/人工否决后反悔的单条回捞路径。
+func TestRequeueCandidateRejectedSingle(t *testing.T) {
+	s := newTestStore(t)
+	c := newCandidate(t, s, "fact", "p", "被拒绝但需要单条回捞的候选")
+	if _, err := s.RejectCandidate(c.Candidate.ID); err != nil {
+		t.Fatalf("RejectCandidate: %v", err)
+	}
+
+	got, err := s.RequeueCandidate(c.Candidate.ID)
+	if err != nil {
+		t.Fatalf("RequeueCandidate: %v", err)
+	}
+	if got.Status != "pending" {
+		t.Fatalf("rejected 应回到 pending，got %s", got.Status)
+	}
+	decisions, err := s.CommitDecisions(c.Candidate.ID)
+	if err != nil {
+		t.Fatalf("CommitDecisions: %v", err)
+	}
+	last := decisions[len(decisions)-1]
+	if last.Action != "reopen" || last.Actor != "human" ||
+		len(last.ReasonCodes) != 1 || last.ReasonCodes[0] != "requeue_rejected" {
+		t.Fatalf("单条回捞应记 requeue_rejected reopen，got %+v", last)
+	}
+}
+
+// 不可回捞的状态必须说明当前状态：运维看到「pending（判定 accept）」才知道
+// 该走 rollback 还是先处理别的，而不是面对一句「不能 requeue」。
+func TestRequeueCandidateExplainsCurrentState(t *testing.T) {
+	s := newTestStore(t)
+	c := newCandidate(t, s, "fact", "p", "已判 accept 但仍 pending 的候选")
+	if err := s.MarkJudgeVerdict(c.Candidate.ID, "accept", "m@v1", "durable"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+	_, err := s.RequeueCandidate(c.Candidate.ID)
+	if !errors.Is(err, ErrCandidateClosed) {
+		t.Fatalf("应报 ErrCandidateClosed，got %v", err)
+	}
+	for _, want := range []string{"pending", "failed", "unsure", "rejected"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应说明当前状态与可回捞状态（缺 %q），got %v", want, err)
+		}
+	}
+}
+
 // ListFailedCandidates 是 --all-failed 的数据源：只出 failed，按最老优先，
 // limit<=0 不限量（清队列的语义，不能悄悄截断）。
 func TestListFailedCandidates(t *testing.T) {

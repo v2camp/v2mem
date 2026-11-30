@@ -8,6 +8,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -158,6 +159,61 @@ func TestApplyMemoryReviewFourActions(t *testing.T) {
 	}
 	if state != "" || by != "" || at != 0 {
 		t.Fatalf("restore 应清空审核痕迹，got %q/%q/%d", state, by, at)
+	}
+}
+
+// 复核动作来自用户输入：correct --content / withdraw --reason 写库前必须打码，
+// 记忆正文与裁决账里都不得残留明文密钥。
+func TestApplyMemoryReviewScrubsSecrets(t *testing.T) {
+	s := newTestStore(t)
+	memID, _ := seedRollbackTarget(t, s, "原正文不含密钥", "m@v1", "")
+
+	secret := "sk-live-abcdef123456"
+	if _, err := s.ApplyMemoryReview(MemoryReviewInput{
+		MemoryID: memID, Action: ReviewActionCorrect,
+		Content: "连接串 api_key=" + secret + " 不要外泄",
+	}); err != nil {
+		t.Fatalf("correct: %v", err)
+	}
+	var content string
+	if err := s.db.QueryRow(`SELECT content FROM memories WHERE id = ?`, memID).Scan(&content); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(content, secret) || !strings.Contains(content, "[redacted]") {
+		t.Fatalf("correct 正文应打码，got %q", content)
+	}
+	var reasons string
+	if err := s.db.QueryRow(`SELECT reason_codes_json FROM commit_decisions
+		WHERE action = ? AND memory_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+		reviewActionAudit, memID).Scan(&reasons); err != nil {
+		t.Fatalf("读 review_action: %v", err)
+	}
+	if strings.Contains(reasons, secret) {
+		t.Fatalf("裁决账不得残留明文密钥，got %s", reasons)
+	}
+
+	// withdraw --reason 同理：候选 status_reason 与裁决账都走同一份打码。
+	mem2, cand2 := seedRollbackTarget(t, s, "等待撤回的记忆", "m@v1", "")
+	if _, err := s.ApplyMemoryReview(MemoryReviewInput{
+		MemoryID: mem2, Action: ReviewActionWithdraw,
+		Reason: "token=abcdefgh12345678 泄露",
+	}); err != nil {
+		t.Fatalf("withdraw: %v", err)
+	}
+	var statusReason, wReasons string
+	if err := s.db.QueryRow(`SELECT status_reason FROM candidates WHERE id = ?`, cand2).Scan(&statusReason); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(statusReason, "abcdefgh12345678") {
+		t.Fatalf("候选 status_reason 应打码，got %q", statusReason)
+	}
+	if err := s.db.QueryRow(`SELECT reason_codes_json FROM commit_decisions
+		WHERE action = ? AND memory_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+		reviewActionAudit, mem2).Scan(&wReasons); err != nil {
+		t.Fatalf("读 withdraw review_action: %v", err)
+	}
+	if strings.Contains(wReasons, "abcdefgh12345678") {
+		t.Fatalf("withdraw 裁决账不得残留明文密钥，got %s", wReasons)
 	}
 }
 
@@ -527,4 +583,207 @@ func TestReviewSummaryIncludesSampledGlobalMemory(t *testing.T) {
 	if q.Counts[ReviewQueueSummary] != 1 {
 		t.Fatalf("summary 计数应与列表同源，got %d", q.Counts[ReviewQueueSummary])
 	}
+}
+
+// ---------- Task 10 归因前移与按 provenance 回滚 ----------
+
+func readMemoryProvenance(t *testing.T, s *Store, memoryID string) map[string]any {
+	t.Helper()
+	var raw string
+	if err := s.db.QueryRow(`SELECT COALESCE(provenance, '') FROM memories WHERE id = ?`,
+		memoryID).Scan(&raw); err != nil {
+		t.Fatalf("读 provenance: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("provenance 必须是 JSON: %q (%v)", raw, err)
+	}
+	return m
+}
+
+// autoCommitMemoryWithTag 造一条 model-auto 自动采纳的记忆，返回记忆与候选 id。
+func autoCommitMemoryWithTag(t *testing.T, s *Store, uid, content, tag string) (memID, candID string) {
+	t.Helper()
+	ev := captureEvidence(t, s, uid, "s", "p", content)
+	c := newCandidate(t, s, "decision", "p", content)
+	attachCandidateEvidence(t, s, c.Candidate.ID, ev.ID, ev.EventUID, ev.ArchiveHash, "direct")
+	res, err := s.ModelAutoCommit(c.Candidate.ID, -1, tag)
+	if err != nil {
+		t.Fatalf("ModelAutoCommit(%s): %v", content, err)
+	}
+	if !res.CreatedMemory || res.MemoryID == "" {
+		t.Fatalf("应新建记忆: %+v", res)
+	}
+	return res.MemoryID, c.Candidate.ID
+}
+
+// 自动采纳必须把 actor/model_tag/prompt_version/prompt_hash 前移进 provenance；
+// 人工 accept 只写 actor=human，不写空的模型归因键。
+func TestAutoCommitWritesProvenanceAttribution(t *testing.T) {
+	s := newTestStore(t)
+	memID, _ := autoCommitMemoryWithTag(t, s, "uid-prov", "自动采纳写入归因", "deepseek:chat@v7")
+
+	prov := readMemoryProvenance(t, s, memID)
+	if prov["model_tag"] != "deepseek:chat@v7" {
+		t.Fatalf("model_tag 未前移: %v", prov)
+	}
+	if prov["actor"] != commit.ActorModelAuto {
+		t.Fatalf("actor 应为 model-auto: %v", prov)
+	}
+	if prov["prompt_version"] != "v7" {
+		t.Fatalf("prompt_version 应取 @ 之后的部分: %v", prov)
+	}
+	hash, _ := prov["prompt_hash"].(string)
+	if len(hash) != 64 {
+		t.Fatalf("prompt_hash 应是 sha256 十六进制: %q", hash)
+	}
+	if prov["preview"] == nil {
+		t.Fatalf("原有证据链键必须保留: %v", prov)
+	}
+
+	// 人工 accept：actor=human，modelTag 为空时不写空键。
+	hc := newCandidate(t, s, "fact", "p", "人工直接采纳不写模型归因")
+	hres, err := s.CommitAccept(hc.Candidate.ID, -1, "")
+	if err != nil {
+		t.Fatalf("CommitAccept: %v", err)
+	}
+	hprov := readMemoryProvenance(t, s, hres.MemoryID)
+	if hprov["actor"] != commit.ActorHuman {
+		t.Fatalf("人工 accept 的 actor 应为 human: %v", hprov)
+	}
+	for _, key := range []string{"model_tag", "prompt_version", "prompt_hash"} {
+		if _, ok := hprov[key]; ok {
+			t.Fatalf("人工 accept 不得写空的 %s: %v", key, hprov)
+		}
+	}
+}
+
+// mergeProvenanceAttribution 保键不丢：legacy 非 JSON 包一层，已有值不被覆盖。
+func TestMergeProvenanceAttributionKeepsExistingKeys(t *testing.T) {
+	got := mergeProvenanceAttribution("free text legacy", "human", "")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(got), &m); err != nil {
+		t.Fatalf("merge 结果必须是 JSON: %q", got)
+	}
+	if m["legacy"] != "free text legacy" || m["actor"] != "human" {
+		t.Fatalf("legacy/actor 处理错: %v", m)
+	}
+	if _, ok := m["model_tag"]; ok {
+		t.Fatalf("空 modelTag 不得写键: %v", m)
+	}
+
+	// 已有 file/line/original_hash 等键保留，指纹稳定可复现。
+	base := `{"file":"a.go","line":12,"original_hash":"abc","model_tag":"m@v1"}`
+	first := mergeProvenanceAttribution(base, "model-auto", "m@v2")
+	second := mergeProvenanceAttribution(base, "model-auto", "m@v2")
+	if first != second {
+		t.Fatal("同一输入的归因合并必须稳定")
+	}
+	if err := json.Unmarshal([]byte(first), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["file"] != "a.go" || m["line"] != float64(12) || m["original_hash"] != "abc" {
+		t.Fatalf("已有键不得丢失: %v", m)
+	}
+	if m["model_tag"] != "m@v2" {
+		t.Fatalf("model_tag 应更新为本次版本: %v", m)
+	}
+
+	// 字面量 null 的旧行不能把合并打崩。
+	got = mergeProvenanceAttribution("null", "model-auto", "m@v3")
+	if err := json.Unmarshal([]byte(got), &m); err != nil || m["model_tag"] != "m@v3" {
+		t.Fatalf("null provenance 合并错: %q (%v)", got, err)
+	}
+}
+
+// commit_decisions 被 7 天清理后，仍能按 memories.provenance 回滚；
+// 人工确认/修正的跳过，已撤回的计 already，dry-run 零写，重跑幂等。
+func TestRollbackModelTagByProvenanceAfterDecisionsGC(t *testing.T) {
+	s := newTestStore(t)
+	const tag = "deepseek:chat@v9"
+	target, targetCand := autoCommitMemoryWithTag(t, s, "uid-p1", "provenance 回滚标的", tag)
+	confirmed, _ := autoCommitMemoryWithTag(t, s, "uid-p2", "人工确认过的记忆", tag)
+	corrected, _ := autoCommitMemoryWithTag(t, s, "uid-p3", "人工修正过的记忆", tag)
+	withdrawn, _ := autoCommitMemoryWithTag(t, s, "uid-p4", "已经撤回过的记忆", tag)
+	other, _ := autoCommitMemoryWithTag(t, s, "uid-p5", "别的版本自动采纳", "deepseek:chat@v8")
+
+	for _, kv := range []struct{ id, state string }{
+		{confirmed, ReviewStateConfirmed},
+		{corrected, ReviewStateCorrected},
+		{withdrawn, ReviewStateWithdrawn},
+	} {
+		if err := s.SetMemoryReviewState(kv.id, kv.state, "human", 1700000000); err != nil {
+			t.Fatalf("preset %s: %v", kv.state, err)
+		}
+	}
+	// 模拟 7 天保留：裁决账全部清掉，只剩记忆归因。
+	if _, err := s.db.Exec(`DELETE FROM commit_decisions`); err != nil {
+		t.Fatalf("delete commit_decisions: %v", err)
+	}
+
+	// dry-run：报告与真实运行一致，零写入。
+	dry, err := s.RollbackModelTag(tag, true, 1700001000)
+	if err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	if dry.Matched != 4 || dry.Withdrawn != 1 || dry.Skipped != 2 || dry.Already != 1 ||
+		dry.Reopened != 0 || dry.ProvenanceMatched != 4 {
+		t.Fatalf("dry-run 计数错: %+v", dry)
+	}
+	if got := memoryStateOf(t, s, target); got != "" {
+		t.Fatalf("dry-run 不得写库，target state=%q", got)
+	}
+
+	rep, err := s.RollbackModelTag(tag, false, 1700001000)
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if rep.Matched != 4 || rep.Withdrawn != 1 || rep.Skipped != 2 || rep.Already != 1 ||
+		rep.Reopened != 1 || rep.ProvenanceMatched != 4 {
+		t.Fatalf("回滚计数错: %+v", rep)
+	}
+	if len(rep.WithdrawnIDs) != 1 || rep.WithdrawnIDs[0] != target {
+		t.Fatalf("撤回明细错: %v", rep.WithdrawnIDs)
+	}
+	if got := memoryStateOf(t, s, target); got != ReviewStateWithdrawn {
+		t.Fatalf("target 应被撤回，got %q", got)
+	}
+	if got := memoryStateOf(t, s, confirmed); got != ReviewStateConfirmed {
+		t.Fatalf("人工确认的记忆不得被回滚，got %q", got)
+	}
+	if got := memoryStateOf(t, s, corrected); got != ReviewStateCorrected {
+		t.Fatalf("人工修正的记忆不得被回滚，got %q", got)
+	}
+	if got := memoryStateOf(t, s, other); got != "" {
+		t.Fatalf("别的 model_tag 不得被回滚，got %q", got)
+	}
+	var cstatus string
+	if err := s.db.QueryRow(`SELECT status FROM candidates WHERE id = ?`, targetCand).Scan(&cstatus); err != nil {
+		t.Fatal(err)
+	}
+	if cstatus != "rejected" {
+		t.Fatalf("回滚后候选应回 rejected，got %q", cstatus)
+	}
+	if got := reviewActionCount(t, s, target, string(commit.ActionReopen)); got != 1 {
+		t.Fatalf("回滚应记一条 reopen，got %d", got)
+	}
+
+	// 重跑幂等：撤回的不再动作，人工状态不变。
+	again, err := s.RollbackModelTag(tag, false, 1700002000)
+	if err != nil {
+		t.Fatalf("重跑: %v", err)
+	}
+	if again.Withdrawn != 0 || again.Reopened != 0 || again.Already != 2 ||
+		again.Skipped != 2 || again.Matched != 4 || again.ProvenanceMatched != 4 {
+		t.Fatalf("重跑应幂等: %+v", again)
+	}
+}
+
+func memoryStateOf(t *testing.T, s *Store, memoryID string) string {
+	t.Helper()
+	var state string
+	if err := s.db.QueryRow(`SELECT review_state FROM memories WHERE id = ?`, memoryID).Scan(&state); err != nil {
+		t.Fatalf("读 review_state: %v", err)
+	}
+	return state
 }

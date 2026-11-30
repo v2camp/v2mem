@@ -2,8 +2,9 @@ package store
 
 // S13 红 case（P1/P2/P3）：先写先红。
 //
-// P1 rejected 89 天不删 / 91 天删且同事务清边；quarantined/withdrawn 永不被 GC。
-// P2 ok/noop 超龄删、quarantined 保留、仍被候选/记忆引用的证据不删。
+// P1 rejected 6 天不删 / 8 天删且同事务清边；quarantined/withdrawn 由
+// GCTransientCandidates 在周期样本写成功后回收（不再「永不 GC」）。
+// P2 ok/noop 超 7 天删、quarantined 保留、仍被候选/记忆引用的证据不删。
 // P3 决策回收后现存候选的裁决仍在、G9/G12 保绿。
 
 import (
@@ -26,7 +27,7 @@ func countQuery(t *testing.T, s *Store, query string, args ...any) int {
 }
 
 // insertRejectedWithEvidence 造一条 rejected 候选：带理由码、证据引用与孤边。
-// §2.2 要求这些「留到到期」，89 天时不许动，91 天删时同事务清干净。
+// §2.2 要求这些「留到到期」，6 天时不许动，8 天删时同事务清干净。
 func insertRejectedWithEvidence(t *testing.T, s *Store, id string, at int64) {
 	t.Helper()
 	if _, err := s.db.Exec(`INSERT INTO candidates
@@ -48,15 +49,15 @@ func insertRejectedWithEvidence(t *testing.T, s *Store, id string, at int64) {
 	}
 }
 
-// P1：rejected 89 天不删（理由码 + 证据引用保留）/ 91 天删且同事务清边；
-// quarantined / withdrawn 永不被 GC（等人工 / 按版本统计）。
+// P1：rejected 6 天不删（理由码 + 证据引用保留）/ 8 天删且同事务清边；
+// quarantined / withdrawn 在周期样本写成功后由 GCTransientCandidates 回收。
 func TestP1RejectedRetentionAndManualTerminals(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now()
-	insertRejectedWithEvidence(t, s, "r89", now.Add(-89*day).Unix())
-	insertRejectedWithEvidence(t, s, "r91", now.Add(-91*day).Unix())
+	insertRejectedWithEvidence(t, s, "r6", now.Add(-6*day).Unix())
+	insertRejectedWithEvidence(t, s, "r8", now.Add(-8*day).Unix())
 
-	veryOld := now.Add(-200 * day).Unix()
+	veryOld := now.Add(-20 * day).Unix()
 	for _, st := range []string{"quarantined", "withdrawn"} {
 		if _, err := s.db.Exec(`INSERT INTO candidates
 			(id, session_id, project, kind, content, content_hash, status, source, created_at, decided_at, status_reason)
@@ -66,50 +67,64 @@ func TestP1RejectedRetentionAndManualTerminals(t *testing.T) {
 		}
 	}
 
-	if _, err := s.GCCandidates(14*day, 90*day); err != nil {
+	if _, err := s.GCCandidates(7*day, 7*day); err != nil {
 		t.Fatalf("GCCandidates: %v", err)
 	}
 
-	// 89 天：还在，理由码与证据引用都留着。
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r89'`); n != 1 {
-		t.Errorf("P1: rejected 89 天不应删除，got %d", n)
+	// 6 天：还在，理由码与证据引用都留着。
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r6'`); n != 1 {
+		t.Errorf("P1: rejected 6 天不应删除，got %d", n)
 	}
 	if got := func() string {
 		var v string
-		_ = s.db.QueryRow(`SELECT judge_reason FROM candidates WHERE id='r89'`).Scan(&v)
+		_ = s.db.QueryRow(`SELECT judge_reason FROM candidates WHERE id='r6'`).Scan(&v)
 		return v
 	}(); got != "low_confidence" {
-		t.Errorf("P1: 89 天的理由码应保留，got %q", got)
+		t.Errorf("P1: 6 天的理由码应保留，got %q", got)
 	}
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='r89'`); n != 1 {
-		t.Errorf("P1: 89 天的证据引用应保留，got %d", n)
-	}
-
-	// 91 天：候选行、孤边、证据引用同事务清干净。
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r91'`); n != 0 {
-		t.Errorf("P1: rejected 91 天应删除，got %d", n)
-	}
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst='r91'`); n != 0 {
-		t.Errorf("P1: 91 天的孤边应同事务清掉，got %d", n)
-	}
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='r91'`); n != 0 {
-		t.Errorf("P1: 91 天的证据引用应同事务清掉，got %d", n)
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='r6'`); n != 1 {
+		t.Errorf("P1: 6 天的证据引用应保留，got %d", n)
 	}
 
-	// 人工/统计终态：永不自动 GC。
+	// 8 天：候选行、孤边、证据引用同事务清干净。
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r8'`); n != 0 {
+		t.Errorf("P1: rejected 8 天应删除，got %d", n)
+	}
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst='r8'`); n != 0 {
+		t.Errorf("P1: 8 天的孤边应同事务清掉，got %d", n)
+	}
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='r8'`); n != 0 {
+		t.Errorf("P1: 8 天的证据引用应同事务清掉，got %d", n)
+	}
+
+	// quarantined / withdrawn 不是 GCCandidates 的删除范围：manual GC 不能误删样本来源。
 	for _, st := range []string{"quarantined", "withdrawn"} {
 		if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, "c-"+st); n != 1 {
-			t.Errorf("P1: %s 永不被 GC，got %d", st, n)
+			t.Errorf("P1: GCCandidates 不应删除 %s，got %d", st, n)
+		}
+	}
+
+	// 周期关闭在样本写成功后调用 GCTransientCandidates：超过 7 天即回收。
+	n, err := s.GCTransientCandidates(now.Add(-7 * day).Unix())
+	if err != nil {
+		t.Fatalf("GCTransientCandidates: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("P1: 应回收 2 条 quarantined/withdrawn 候选，got %d", n)
+	}
+	for _, st := range []string{"quarantined", "withdrawn"} {
+		if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, "c-"+st); n != 0 {
+			t.Errorf("P1: %s 超过 7 天应被 GCTransientCandidates 回收，got %d", st, n)
 		}
 	}
 }
 
-// P2：ok/noop 完成 Bundle 超过 30 天可删（含 items）；quarantined / failed /
+// P2：ok/noop 完成 Bundle 超过 7 天可删（含 items）；quarantined / failed /
 // pending / 保护期内一律不动；items 的证据仍被候选或记忆引用时整个 Bundle 保留。
 func TestP2TerminalBundleRetentionAndEvidenceGuard(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now()
-	old := now.Add(-31 * day).Unix()
+	old := now.Add(-8 * day).Unix()
 	fresh := now.Add(-1 * day).Unix()
 
 	if _, err := s.db.Exec(`INSERT INTO evidence_sources(id, created_at, updated_at)
@@ -159,7 +174,7 @@ func TestP2TerminalBundleRetentionAndEvidenceGuard(t *testing.T) {
 		t.Fatalf("insert memory_evidence: %v", err)
 	}
 
-	got, err := s.GCTerminalBundles(30 * day)
+	got, err := s.GCTerminalBundles(7 * day)
 	if err != nil {
 		t.Fatalf("GCTerminalBundles: %v", err)
 	}
@@ -184,12 +199,12 @@ func TestP2TerminalBundleRetentionAndEvidenceGuard(t *testing.T) {
 	}
 }
 
-// P3：决策回收只删「对应候选已被 GC 且超过保留窗口」的孤立行；
+// P3：决策回收只删「对应候选已被 GC 且超过 7 天窗口」的孤立行；
 // 现存候选的裁决必须全留（否则 eval G9 会红），G9/G12 保绿。
 func TestP3DecisionGCKeepsLiveCandidateVerdicts(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now()
-	old := now.Add(-100 * day).Unix()
+	old := now.Add(-8 * day).Unix()
 
 	// 两条现存终态候选 + 各自裁决。
 	for _, tc := range []struct{ id, status, action string }{
@@ -222,7 +237,7 @@ func TestP3DecisionGCKeepsLiveCandidateVerdicts(t *testing.T) {
 		t.Fatalf("insert fresh orphan: %v", err)
 	}
 
-	got, err := s.GCCommitDecisions(90 * day)
+	got, err := s.GCCommitDecisions(7 * day)
 	if err != nil {
 		t.Fatalf("GCCommitDecisions: %v", err)
 	}
@@ -251,6 +266,85 @@ func TestP3DecisionGCKeepsLiveCandidateVerdicts(t *testing.T) {
 	}
 }
 
+// GCTransientCandidates：超过 cutoff 的 quarantined/withdrawn 才删，7 天内保留；
+// 没有 decided_at 的历史行按 created_at 判定；删除时同事务清 edges 与候选证据引用。
+func TestGCTransientCandidatesBoundaryAndEdgeCleanup(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now()
+	old := now.Add(-8 * day).Unix()
+	fresh := now.Add(-1 * day).Unix()
+
+	insert := func(id, status string, created int64, decided any) {
+		t.Helper()
+		if _, err := s.db.Exec(`INSERT INTO candidates
+			(id, session_id, project, kind, content, content_hash, status, source, created_at, decided_at)
+			VALUES (?, 's', 'p', 'fact', ?, ?, ?, 'distill', ?, ?)`,
+			id, "内容 "+id, "h-"+id, status, created, decided); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	insert("q-old", "quarantined", old, old)
+	insert("w-old", "withdrawn", old, nil) // 历史行没有 decided_at：按 created_at
+	insert("q-fresh", "quarantined", fresh, fresh)
+	insert("w-fresh", "withdrawn", fresh, nil)
+
+	memID := mustAdd(t, s, "孤边源记忆")
+	for _, id := range []string{"q-old", "w-old", "q-fresh", "w-fresh"} {
+		if _, err := s.db.Exec(`INSERT INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`, memID, id); err != nil {
+			t.Fatalf("insert edge %s: %v", id, err)
+		}
+		if _, err := s.db.Exec(`INSERT INTO candidate_evidence(candidate_id, evidence_id, created_at)
+			VALUES (?, ?, ?)`, id, "ev-"+id, old); err != nil {
+			t.Fatalf("insert evidence %s: %v", id, err)
+		}
+	}
+
+	n, err := s.GCTransientCandidates(now.Add(-7 * day).Unix())
+	if err != nil {
+		t.Fatalf("GCTransientCandidates: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("应删除 2 条超期隔离/撤回候选，got %d", n)
+	}
+	for _, id := range []string{"q-old", "w-old"} {
+		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, id); got != 0 {
+			t.Errorf("%s 超期应删除，got %d", id, got)
+		}
+		if got := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst=?`, id); got != 0 {
+			t.Errorf("%s 的孤边应清掉，got %d", id, got)
+		}
+		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id=?`, id); got != 0 {
+			t.Errorf("%s 的候选证据引用应清掉，got %d", id, got)
+		}
+	}
+	for _, id := range []string{"q-fresh", "w-fresh"} {
+		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, id); got != 1 {
+			t.Errorf("%s 7 天内应保留，got %d", id, got)
+		}
+		if got := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst=?`, id); got != 1 {
+			t.Errorf("%s 7 天内其边应保留，got %d", id, got)
+		}
+	}
+}
+
+// GCCandidates 传 0 时默认窗口就是 7 天：8 天前的 rejected 会被回收。
+func TestGCCandidatesDefaultWindowIsSevenDays(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now()
+	if _, err := s.db.Exec(`INSERT INTO candidates
+		(id, session_id, project, kind, content, content_hash, status, source, created_at, decided_at)
+		VALUES ('r-default', 's', 'p', 'fact', '默认窗口', 'h-r-default', 'rejected', 'distill', ?, ?)`,
+		now.Add(-8*day).Unix(), now.Add(-8*day).Unix()); err != nil {
+		t.Fatalf("insert rejected: %v", err)
+	}
+	if _, err := s.GCCandidates(0, 0); err != nil {
+		t.Fatalf("GCCandidates: %v", err)
+	}
+	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r-default'`); n != 0 {
+		t.Errorf("默认 7 天窗口应回收 8 天前的 rejected，got %d", n)
+	}
+}
+
 // ---------- 新增分支的覆盖用例（store 覆盖率余量只有 0.1pt，不许留未测分支）----------
 
 // seedTerminalBundle 造一个超龄 ok 完成 Bundle（含一条 item），供默认保留期与
@@ -274,10 +368,10 @@ func seedTerminalBundle(t *testing.T, s *Store, id string, at int64) {
 	}
 }
 
-// 传 0 走默认 30 天保留期；空集合时 SkippedReferenced 也不许为负。
+// 传 0 走默认 7 天保留期；空集合时 SkippedReferenced 也不许为负。
 func TestGCTerminalBundlesDefaultRetention(t *testing.T) {
 	s := newTestStore(t)
-	old := time.Now().Add(-31 * day).Unix()
+	old := time.Now().Add(-8 * day).Unix()
 	seedTerminalBundle(t, s, "b-default", old)
 
 	got, err := s.GCTerminalBundles(0)
@@ -302,14 +396,14 @@ func TestGCTerminalBundlesRollsBackOnWriteFailure(t *testing.T) {
 	for _, table := range []string{"evidence_bundle_items", "evidence_bundles"} {
 		t.Run(table, func(t *testing.T) {
 			s := newTestStore(t)
-			old := time.Now().Add(-31 * day).Unix()
+			old := time.Now().Add(-8 * day).Unix()
 			seedTerminalBundle(t, s, "b-fail", old)
 			undo, err := testkit.FailWritesOn(s.db, table, "DELETE")
 			if err != nil {
 				t.Fatalf("FailWritesOn(%s): %v", table, err)
 			}
 			defer undo()
-			if _, err := s.GCTerminalBundles(30 * day); err == nil {
+			if _, err := s.GCTerminalBundles(7 * day); err == nil {
 				t.Fatalf("%s 的 DELETE 失败应冒泡", table)
 			}
 			if n := countQuery(t, s, `SELECT COUNT(*) FROM evidence_bundles WHERE id='b-fail'`); n != 1 {
@@ -328,15 +422,15 @@ func TestGCTerminalBundlesSurfacesBeginFailure(t *testing.T) {
 	if err := s.db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := s.GCTerminalBundles(30 * day); err == nil {
+	if _, err := s.GCTerminalBundles(7 * day); err == nil {
 		t.Fatal("Begin 失败应上报")
 	}
 }
 
-// 决策回收：传 0 走默认 90 天；写失败如实冒泡。
+// 决策回收：传 0 走默认 7 天；写失败如实冒泡。
 func TestGCCommitDecisionsDefaultAndWriteFailure(t *testing.T) {
 	s := newTestStore(t)
-	old := time.Now().Add(-100 * day).Unix()
+	old := time.Now().Add(-8 * day).Unix()
 	if _, err := s.db.Exec(`INSERT INTO commit_decisions
 		(id, candidate_id, revision, action, actor, idempotency_key, created_at)
 		VALUES ('d-cov', 'c-gone', 0, 'reject', 'auto', 'key-cov', ?)`, old); err != nil {

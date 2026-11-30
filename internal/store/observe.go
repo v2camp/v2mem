@@ -260,10 +260,10 @@ func scanObservation(row interface{ Scan(...any) error }) (Observation, error) {
 // 快照后更与采集层解耦；候选与 Bundle 的证据摘要超龄即丢是已接受的代价
 // （spec §3：不为 pending 候选保留原文）。因此年龄与条数两条删除路径都直接删，
 // 不看引用图。
-// maxAge<=0 时按 30 天；maxKeep<=0 时按 5 万条。
+// maxAge<=0 时按 7 天（与中间数据统一口径）；maxKeep<=0 时按 5 万条。
 func (s *Store) GCObservations(maxAge time.Duration, maxKeep int) (*ObsGCResult, error) {
 	if maxAge <= 0 {
-		maxAge = 30 * 24 * time.Hour
+		maxAge = TransientRetention
 	}
 	if maxKeep <= 0 {
 		maxKeep = 50000

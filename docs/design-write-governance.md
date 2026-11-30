@@ -13,7 +13,7 @@
 
 | 项 | 现状 |
 |:---|:---|
-| 写库路径 | 现状 6 条：CLI `mem add`（`cmd/mem/main.go:300`）、MCP `add` 工具、`mem ingest`（`cmd/mem/level1.go:94`）、`mem accept` 与 MCP `accept`（走隔离区升格，**显式**裁决）、`mem batch`（按方案批量裁决，`--dry-run` 过目后执行，带归档与 `--rollback`） |
+| 写库路径 | 现状 6 条：CLI `mem add`（`cmd/mem/main.go:300`）、MCP `add` 工具、`mem ingest`（`cmd/mem/level1.go:94`）、`mem accept` 与 MCP `accept`（走隔离区升格，**显式**裁决）、`mem review` 复核动作；`mem batch` 已下线 |
 | 钩子写永久库吗 | **否**。钩子仍不 `store.Add`。观测缓冲写入同库另表 `observations`（`source=hook-observe`）。默认 `mem search` 不看它；`layer=observation` 或 `both` 才查痕迹 |
 | 去重键 | `(content_hash, project)`，跨工程同句各自独立 —— 设计文档明示的既定语义，**不是 bug**（见 `design-dedup-merge` e2e） |
 | 那 208 条是谁 | 脚本紧凑循环调 `mem add` 灌入（对应 ~200 条检索基准）。**既非 hooks 自动灌，也非 LLM 逐条决策**——是第三类：无来源标记的批量写入 |
@@ -51,7 +51,7 @@
 |:---|:---|:---|:---|
 | 观测 | hooks（失败则 spool） | `observations` | 默认否；`--layer observation` 或 `both` 可搜 |
 | 蒸馏 | `mem distill`（规则或可选本地模型） | `candidates`，`status=pending`，`source=distill` | 否 |
-| 采纳 | `mem accept` / `mem batch --plan` | `memories`，`source=distill-accept`，记忆沿用候选 id；仅链接已有记忆时写 `edges.rel=derived_from`（dst 是候选 id）；批量落的 `actor=human-reviewed-llm` | 是 |
+| 采纳 | 模型自动裁决（accept 过提交矩阵）或人工 `mem review` | `memories`，`source=distill-accept`，记忆沿用候选 id；自动采纳标未审核并写 `provenance`（`model_tag` / `prompt_hash` / `actor`）；仅链接已有记忆时写 `edges.rel=derived_from`（dst 是候选 id） | 是 |
 
 - `mem distill` / `mem reject` / `import-transcript` **禁止** `INSERT memories`。LLM 超时或 JSON 不合规：写 `distill_runs` 失败行，不写候选，默认退出码 0；`--strict` 才非零。
 - 同一会话的同一批观测只蒸馏一次（`distill_runs.window_key`）。Stop 每轮都触发时不会放大噪声。
@@ -223,19 +223,20 @@ MCP `add` 的 schema 声明 `required:["content"]`；写侧一律带 `source`（
 ③ R8 按工程分组取最大值（跨工程不相加）④ `candidates ls --project` 就近过滤。
 `hooks 只读护栏`（§5）不得因只读 COUNT 而失效。
 
-### 12.5 点 4 评估结论：不落地（1/2/3/5 落地后复核）
+### 12.5 点 4 复盘：SessionStart 不挂 GC，改由周期关闭清理
 
-点 4 = 在 `SessionStart` 里挂 `GCCandidates`，让超 14 天的 pending 自动转 `expired`。
-1/2/3/5 全部落地并验收后复核，结论是**不做**：
+点 4 原议 = 在 `SessionStart` 挂 `GCCandidates`，让超 14 天的 pending 自动转 `expired`。
+1/2/3/5 落地后复核结论：**SessionStart 仍不挂 GC**（hooks 只读护栏、读侧延迟口径不变）；
+但「超期候选无人处置」已由 [`design-period-artifacts.md`](./design-period-artifacts.md)
+的周期关闭解决：
 
 | 维度 | 结论 |
 |:---|:---|
-| 红线 | `GCCandidates` 是 `UPDATE` + `DELETE`（pending → `expired`、删 90 天以上已采纳行）。挂在 `SessionStart` 直接撞 §5「hooks 只读护栏」；还会给每个会话加一次写事务，污染 R3 读侧延迟口径（R3 只统计 `prompt-submit` / `session-start` 的 ms），并使 §12.4 的只读断言失效 |
-| 边际价值 | 点 1 让本工程 pending 计数在会话开始可见，点 2 让会话内可显式裁决，点 3 让跨工程候选不再污染本工程 R8 判级——「发现 → 裁决」闭环已闭合。自动过期不新增任何触发能力，只新增一种无人裁决的处置 |
-| 实证 | 2026-11-09 真实库 13 条 pending，最老 `2026-11-07 22:55`（1.41 天），距 14 天阈值还有 12.59 天；按工程为 training-products 7 / v2mem 4 / Ydisks-Xianyu-Helper 2。挂上去至少 12 天内**零次生效** |
-| 原则 | 自动转 `expired` 等于替用户丢弃**从未读过**的证据，长期不开会话的工程首当其冲。§12.2 记录的「跨项目混入 → reject」误诊正是这个错误的样本，不能把它自动化放大 |
+| 触发点 | 写侧 `Stop` / `SessionEnd` detach 的 `mem maintain --stage=close`，以及 12h 定时任务；读路径零写 |
+| 顺序 | 先写周期指标/样本，再写 `period_closed`，最后按 7 天清理；样本未写成功不删 |
+| 超期候选 | pending 超 7 天转 `expired`；quarantined / withdrawn 先入样本再删，不再是「永不 GC」 |
+| 护栏 | hooks 只读；巡检只报不删；备份未确认有效则零删除 |
 
-**替代项**（同等收益、零护栏冲突，均不在本次范围）：
-
-- 若需要紧迫度，可在点 1 的只读行里补一次 `MIN(created_at)` 显示「最老待裁决 N 天」，仍是 `SELECT`；代价是多一次查询、注入预算更紧（点 1 已有小预算让路逻辑）。
-- 真要回收证据走人工路径：在对应工程会话里用 `mem candidates ls --project P --policy` 逐条裁决，或用户确认后跑 `mem gc --candidates`；判据侧按 [`ops-watch.md`](./ops-watch.md) §5 R8 的「就近裁决」动作，不跨工程批量处理。
+人工路径保留：`mem review ls` 就近查看，误拒用 `review requeue <candidateID>` 回捞，
+已入库记忆用 `review restore <memoryID>` 恢复。
+按 `model-tag` 整批回滚见 `review rollback`。

@@ -57,17 +57,44 @@ func (s *Store) MarkJudgeVerdictCAS(id, verdict, model, reason string, expectedR
 	return nil
 }
 
-// CountPending 统计全库「还没被判定」的 pending 候选数，供积压触发判定用。
+// CountPending 统计全库「还没被判定」的 pending 候选数。
+//
+// 自动触发判据已改为年龄口径（OldestUnjudgedPendingAge），这里只保留为积压规模的
+// 只读读数（诊断/统计用），不再充当触发阈值。
 //
 // 必须排除 judge_verdict!=”：影子期不改 status，已判的行仍然是 pending；
-// 若照旧全数统计，积压会永远 ≥ 阈值，自动触发每 24h 空跑一次。
-// 用全库而不是按工程：judge 一次处理的就是全库最老的一批，触发条件与它处理的
-// 范围保持一致，否则「某工程 30 条却永不触发」取决于别的工程有没有先到阈值。
+// 若照旧全数统计，积压数会永远虚高，看不出真正的待判规模。
+// 用全库而不是按工程：judge 一次处理的就是全库最老的一批，读数口径与它处理的
+// 范围保持一致，否则「某工程 30 条」会取决于别的工程有多少。
 func (s *Store) CountPending() (int, error) {
 	var n int
 	err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM candidates WHERE status = 'pending' AND judge_verdict = ''`).Scan(&n)
 	return n, err
+}
+
+// OldestUnjudgedPendingAge 返回最老「还没被判定」的 pending 候选有多老（秒）。
+//
+// 触发口径从条数改为年龄：低量工程每天只产生一两条，累计永远到不了 20 条，
+// 按条数触发等于等候选被 7 天保留期清掉。筛选条件与 CountPending 完全一致
+// （status='pending' 且 judge_verdict 为空的记录），两者的「可判集合」不能出现分叉。
+//
+// age = now - min(created_at)，夹到 0（时钟回拨或夹具写入未来时间时不返回负数）；
+// 没有未判定 pending 时返回 0，调用方据此判定「无可判」。只读单次聚合。
+func (s *Store) OldestUnjudgedPendingAge(now int64) (int64, error) {
+	var oldest int64
+	err := s.db.QueryRow(
+		`SELECT COALESCE(MIN(created_at), 0) FROM candidates WHERE status = 'pending' AND judge_verdict = ''`).Scan(&oldest)
+	if err != nil {
+		return 0, err
+	}
+	if oldest <= 0 {
+		return 0, nil
+	}
+	if age := now - oldest; age > 0 {
+		return age, nil
+	}
+	return 0, nil
 }
 
 // JudgedReject 是「模型判了否决、但还没人裁决」的候选，供批量清积压用。

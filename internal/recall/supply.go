@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/v2camp/v2mem/internal/commit"
+	"github.com/v2camp/v2mem/internal/scrub"
 	"github.com/v2camp/v2mem/internal/store"
 )
 
@@ -590,10 +591,13 @@ func Query(st QueryStore, opt QueryOptions) (Result, error) {
 		opt.Deep = true
 	}
 
+	// 轨迹里落的是打码后的 query；实际检索仍用 opt.Query，互不影响。
 	tr := store.ReadTrace{
 		SessionID: opt.SessionID, Project: opt.Project, Harness: opt.Harness,
-		QueryGate: "run", RawQuery: opt.Query, FocusQuery: strings.TrimSpace(opt.Query),
-		Scope: opt.Scope, TargetLimit: opt.Limit, BudgetChars: opt.Budget,
+		QueryGate:  "run",
+		RawQuery:   scrub.Apply(opt.Query, false),
+		FocusQuery: scrub.Apply(strings.TrimSpace(opt.Query), false),
+		Scope:      opt.Scope, TargetLimit: opt.Limit, BudgetChars: opt.Budget,
 		Overfetch: poolSize(opt.Limit),
 	}
 	finish := func() {

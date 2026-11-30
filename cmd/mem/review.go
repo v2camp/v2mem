@@ -18,7 +18,7 @@ import (
 
 // reviewStateLabels 是四段的中文标题，顺序与 store.ReviewQueueStates() 一致。
 var reviewStateLabels = map[string]string{
-	store.ReviewQueuePending:     "待判定",
+	store.ReviewQueuePending:     "待判定（含模型不确定）",
 	store.ReviewQueueSummary:     "未审核摘要",
 	store.ReviewQueueQuarantined: "隔离",
 	store.ReviewQueueFailed:      "失败",
@@ -47,7 +47,7 @@ func cmdReview(args []string) error {
 		fmt.Println("  correct <memoryID> --content TEXT     人工修正正文（保留模型原提案）")
 		fmt.Println("  withdraw <memoryID> [--reason TEXT]  撤回（退出检索，行与证据保留）")
 		fmt.Println("  restore <memoryID>                    撤回的逆动作")
-		fmt.Println("  requeue <candidateID|前缀>...         把 failed 候选放回 pending 重判（attempt 归零、清判定痕迹）")
+		fmt.Println("  requeue <candidateID|前缀>...         把可回捞候选（failed / unsure / rejected）放回 pending 重判（attempt 归零、清判定痕迹）")
 		fmt.Println("  rollback --model-tag TAG [--dry-run]  按版本回滚自动记忆")
 		fmt.Println("  stats [--judge]                      按版本标定统计（只读，阈值只提示；--judge 看判定器维度）")
 		return nil
@@ -320,6 +320,9 @@ func reviewDecision(it store.ReviewItem) string {
 	if it.Actor != "" || it.Action != "" {
 		parts = append(parts, "裁决 "+it.Actor+"/"+it.Action)
 	}
+	if it.JudgeVerdict != "" {
+		parts = append(parts, "初判 "+it.JudgeVerdict)
+	}
 	if it.Status == store.ReviewQueueFailed && it.Attempt > 0 {
 		parts = append(parts, fmt.Sprintf("attempt %d", it.Attempt))
 	}
@@ -348,11 +351,12 @@ func ageText(sec int64) string {
 	}
 }
 
-// cmdReviewRequeue 把 failed 候选放回 pending，供修好上游后重判。
+// cmdReviewRequeue 把可回捞候选放回 pending，供修好上游或人工反悔后重判。
 //
+// 单条 <id> 依次尝试 failed / unsure / rejected（store 判定并给出当前状态）；
 // 为什么需要 --all-failed：failed 常常是「整批一次坏输出」造成的（CLI 认证失效、
-// 模板漂移），逐条敲 ID 不现实；而单人重判又必须能选范围，所以两种形态都给。
-// 不含 --all（跨状态）：只有 failed 是安全可逆的，其余状态回退要走 rollback。
+// 模板漂移），逐条敲 ID 不现实。--all-failed 只处理 failed：批量放开 rejected
+// 会让「一次手滑撤掉一批」变成一次 requeue 就全部复活。
 func cmdReviewRequeue(args []string) error {
 	var c common
 	fs := flag.NewFlagSet("review requeue", flag.ContinueOnError)
@@ -400,7 +404,7 @@ func cmdReviewRequeue(args []string) error {
 
 	failedN := 0
 	for _, t := range targets {
-		cand, err := st.RequeueFailedCandidate(t)
+		cand, err := st.RequeueCandidate(t)
 		if err != nil {
 			items = append(items, requeueItem{ID: t, Error: err.Error()})
 			continue

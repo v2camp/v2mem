@@ -145,6 +145,64 @@ func TestReviewRequeuePartialFailure(t *testing.T) {
 	}
 }
 
+// unsure 也是可回捞状态：模型拿不定主意的候选能通过同一条命令重判。
+func TestReviewRequeueUnsure(t *testing.T) {
+	st := newJudgeStore(t)
+	cand := seedCandidate(t, st, "fact", "模型不确定、需要人工放回重判")
+	if err := st.MarkJudgeVerdict(cand.ID, "unsure", "m@v1", "证据不足"); err != nil {
+		t.Fatalf("MarkJudgeVerdict: %v", err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return cmdReview([]string{"requeue", "--db", st.Path(), cand.ID})
+	})
+	if err != nil {
+		t.Fatalf("review requeue unsure: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已放回 pending") {
+		t.Fatalf("应报告放回，got:\n%s", out)
+	}
+	list, err := st.ListUnjudgedCandidates("", 10)
+	if err != nil {
+		t.Fatalf("ListUnjudgedCandidates: %v", err)
+	}
+	found := false
+	for _, c := range list {
+		if c.ID == cand.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("requeue 后 judge 应能重新取到 unsure 候选")
+	}
+}
+
+// rejected 单条回捞：judge/人工否决后反悔，不必整批 rollback。
+func TestReviewRequeueRejected(t *testing.T) {
+	st := newJudgeStore(t)
+	cand := seedCandidate(t, st, "fact", "被拒绝后需要单条回捞的候选")
+	if _, err := st.RejectCandidate(cand.ID); err != nil {
+		t.Fatalf("RejectCandidate: %v", err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return cmdReview([]string{"requeue", "--db", st.Path(), cand.ID})
+	})
+	if err != nil {
+		t.Fatalf("review requeue rejected: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已放回 pending") {
+		t.Fatalf("应报告放回，got:\n%s", out)
+	}
+	got, err := st.ResolveCandidate(cand.ID)
+	if err != nil {
+		t.Fatalf("ResolveCandidate: %v", err)
+	}
+	if got.Status != "pending" {
+		t.Fatalf("rejected 应回到 pending，got %s", got.Status)
+	}
+}
+
 // 全部目标都无效时必须有非零退出：脚本靠它判断「这批没救回来」。
 func TestReviewRequeueAllSkippedErrors(t *testing.T) {
 	st := newJudgeStore(t)

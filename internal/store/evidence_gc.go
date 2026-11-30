@@ -14,7 +14,7 @@ import (
 // 引用图反查为前置条件，绝不做「按年龄直接删段」。
 //
 // 但「引用」只认一条：memory_evidence.archive_hash（最终记忆的证据链）。
-// 观测按 30 天窗口回收，候选按 90 天窗口回收，Bundle 是有界保留的派生物；
+// 观测按 7 天窗口回收，候选按 7 天窗口回收，Bundle 是有界保留的派生物；
 // 它们都不再钉住归档。候选原文超龄即丢是已接受的代价（spec §3 非目标：
 // 不为 pending 候选保留原文），摘要仍在。
 //
@@ -34,7 +34,7 @@ type ArchivedSegment struct {
 // 只有 memory_evidence.archive_hash 指向的段才算「有引用」，绝不进回收集合。
 //
 // 为什么只剩这一条：
-//   - 观测（observations.archive_hash）只承载 30 天采集窗口，超龄即回收。
+//   - 观测（observations.archive_hash）只承载 7 天采集窗口，超龄即回收。
 //     记忆原文由归档段承载（memory_evidence.archive_hash），快照后更与采集层
 //     解耦；观测行在不在都不构成对归档的引用。
 //   - 候选（candidate_evidence.archive_hash）是 spec §3 明确的非目标：不为
@@ -45,7 +45,7 @@ type ArchivedSegment struct {
 //     归档：观测消失后段自然成为孤儿。
 //
 // 放宽这一条等于允许自动 GC 挖断最终记忆的证据链；恢复旧的多条保护则会让
-// 采集/候选层把归档永久钉住，30 天窗口就失去意义。
+// 采集/候选层把归档永久钉住，7 天窗口就失去意义。
 const archiveRefGuard = `EXISTS (SELECT 1 FROM memory_evidence m WHERE m.archive_hash = a.archive_hash)`
 
 // UnreferencedArchives 列出没有任何记忆证据指向、且创建时间早于 cutoff 的归档段。
@@ -147,16 +147,20 @@ func (s *Store) ArchiveExists(hash string) (bool, error) {
 	return n > 0, nil
 }
 
-// DeleteEmptyEvidenceSources 删除既无归档、也无观测的证据源行，返回删除行数。
+// DeleteEmptyEvidenceSources 删除既无归档、也无观测、也无 Bundle/序号洞的证据源行，
+// 返回删除行数。
 //
 // evidence_sources 是序号账本（generation / last_seq / cursor_seq）。留下一条
 // 「空转」的源没有价值（它守护的数据已经全没了），但删掉仍有历史的源会让下一次
-// 捕获从 seq=1 重新分配、与留存的观测撞号——所以两个 NOT EXISTS 缺一不可。
+// 捕获从 seq=1 重新分配、与留存的观测撞号——所以 NOT EXISTS 必须覆盖所有引用方。
+// Bundle / 洞仍引用 source_id（外键），先删源会直接触发 FK 约束失败。
 func (s *Store) DeleteEmptyEvidenceSources(cutoff int64) (int, error) {
 	res, err := s.db.Exec(`DELETE FROM evidence_sources
 		 WHERE updated_at < ?
 		   AND NOT EXISTS (SELECT 1 FROM evidence_archives a WHERE a.source_id = evidence_sources.id)
-		   AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.source_id = evidence_sources.id)`, cutoff)
+		   AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.source_id = evidence_sources.id)
+		   AND NOT EXISTS (SELECT 1 FROM evidence_bundles b WHERE b.source_id = evidence_sources.id)
+		   AND NOT EXISTS (SELECT 1 FROM evidence_gaps g WHERE g.source_id = evidence_sources.id)`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("删除空转证据源失败: %w", err)
 	}

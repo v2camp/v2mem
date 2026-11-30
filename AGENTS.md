@@ -33,6 +33,7 @@ curl 发布版或 `make install` 落地的是真实文件，重建仓库不影�
    落观测。不要为"让它记住"而手动塞上下文，也不要为"确认它在跑"而每轮查审计。
 3. **观测走定时任务**：在该机配置定时任务后每 12h 跑 `scripts/watch-v2mem.sh --window 12h`。只有 `FAIL` 需要人介入，
    `WARN` 观察，`INFO` 忽略（冷启动期库 < 20 条时，R2/R4 按设计降级为 `INFO`）。
+   写侧另配每 12h 跑 `mem maintain --stage=close`（写周期文件并清 7 天中间数据），**不与只读巡检混跑**。
 4. **判据错误自查**（以本仓库当前提交为准，发布版行为可能不同）：`session-start` 的 `empty` 恒为 false，
    只有 `prompt-submit` 的 `empty` 反映检索质量。
 
@@ -43,7 +44,11 @@ curl 发布版或 `make install` 落地的是真实文件，重建仓库不影�
    `manual_rate`；异常时先 `MEM_NO_AUTOMATION=1` 停自动写侧，再改配置。
 3. 错误记忆用 `mem review withdraw <id>`；整批回滚先跑
    `mem review rollback --model-tag <tag> --dry-run` 核对 matched/skipped。
-4. 积压接近 15 天 SLA 时优先处理吞吐/drain，不扩大自动采纳范围。
+4. 中间数据只留 **7 天**；积压接近该上限时优先处理吞吐/drain，不扩大自动采纳范围。
+5. **周期产物**：最终只保留记忆内容、周期指标、周期样本三类。记忆不按 7 天删除；
+   周期文件在 `<db 目录>/periods/<period>.metrics.md`（留 8 个周期）与
+   `<period>.samples.md`（留 4 个周期）；`mem maintain --stage=close` 先写文件再删中间数据。
+   口径见 [`docs/design-period-artifacts.md`](./docs/design-period-artifacts.md)。
 
 ## 文档纪律（AI 友好，硬约束）
 

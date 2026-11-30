@@ -556,10 +556,10 @@ func (s *Store) commitAcceptView(view *CommitCandidate, expectedRevision int, ac
 		if err != nil {
 			return err
 		}
-		prov := commitProvenance(rows, cur.ID)
-		if _, err := q.ExecContext(ctx, `UPDATE memories
-			SET provenance = CASE WHEN provenance IS NULL OR provenance = '' THEN ? ELSE provenance END
-			WHERE id = ?`, prov, memoryID); err != nil {
+		// 归因前移：model_tag/prompt_hash/actor 一并写进 provenance。
+		// commit_decisions 只保留 7 天，按版本回滚必须能从记忆行本身找到归因。
+		prov, err := mergeAcceptProvenance(ctx, q, memoryID, commitProvenance(rows, cur.ID), actor, modelTag)
+		if err != nil {
 			return err
 		}
 		if _, err := writeMemoryEvidence(ctx, q, memoryID, rows, now); err != nil {

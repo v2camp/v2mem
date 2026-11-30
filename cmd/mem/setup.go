@@ -28,20 +28,25 @@ const (
 )
 
 // setupNotice 是写盘成功后必须打印的告知（不是提问）。
+// 不再指路已退役的 `mem judge --stats`：它在 judge.go 里只剩一句报错。
 func setupNotice(name, tag string) string {
 	return fmt.Sprintf(`已将判定器与蒸馏的模型来源设为 %s（%s）。
 judge 的候选正文与蒸馏的观测摘要会发往该 CLI 所连的远端模型；本机不另存副本。
 
-%s下一步：mem judge --stats 查看影子期一致率（判定只记 verdict，不改记忆）。
-回退：mem setup --undo。
+%s回退：mem setup --undo。
 `, name, tag, autoSpawnNotice())
 }
 
-// autoSpawnNotice 是配好模型后必须打印的自动触发告知：开着什么、边界在哪、怎么关。
-// 宿主钩子不继承 shell 环境，所以关闭方式以写进 model.json 的命令为主，环境变量为辅。
+// autoSpawnNotice 是配好模型后必须打印的自动触发告知：真实行为、边界、复核与回退。
+// 自动子进程带 --apply-reject/--apply-accept，会真的改状态并写入未审核记忆，
+// 所以文案不能再宣称「影子」。宿主钩子不继承 shell 环境，关闭方式以写进
+// model.json 的命令为主，环境变量为辅。
 func autoSpawnNotice() string {
-	return fmt.Sprintf("积压自动判定已开启：候选 ≥%d 条时在会话结束时后台跑一次判定，默认影子（只记判定，不改记忆）。\n"+
-		"关闭自动判定：mem setup --mode off；临时关闭可设 MEM_JUDGE_SPAWN=0。\n", judgeDefaultMinPending)
+	return "自动判定已开启：最老 pending 达到 1 天时，会话结束后台跑一次 judge；" +
+		"会自动 accept/reject，accept 写入未审核记忆（不等于已验收）。\n" +
+		"复核：mem review ls 逐条 confirm/correct/withdraw；整批回退先跑 " +
+		"mem review rollback --model-tag <tag> --dry-run 核对 matched/skipped。\n" +
+		"关闭自动判定：mem setup --mode off；临时关闭可设 MEM_NO_AUTOMATION=1（仅判定可设 MEM_JUDGE_SPAWN=0）。\n"
 }
 
 // noHeadlessHint 点名「本机装了、但已知不能当非交互后端」的 CLI。
@@ -156,7 +161,7 @@ func cmdSetup(args []string) error {
 		if err := distill.SaveModelConfig(path, next); err != nil {
 			return err
 		}
-		fmt.Printf("已将模型来源切换为 API：%s / %s。\n密钥只写入 %s（0600），不经命令行参数或环境变量传入。\n%s下一步：mem judge --stats 查看影子期一致率（判定只记 verdict，不改记忆）。\n回退：mem setup --undo。\n",
+		fmt.Printf("已将模型来源切换为 API：%s / %s。\n密钥只写入 %s（0600），不经命令行参数或环境变量传入。\n%s回退：mem setup --undo。\n",
 			next.Provider, next.Model, path, autoSpawnNotice())
 		return nil
 	}
@@ -389,7 +394,7 @@ func printSetupStatus(path string) error {
 	if cfg.Mode == "" || cfg.Mode == "off" {
 		fmt.Println("下一步：mem setup 配置模型来源（--dry-run 只验证不写盘）。")
 	} else {
-		fmt.Println("下一步：mem judge --stats 查看影子期一致率；mem judge 立即判一批（只记 verdict，不改记忆）。")
+		fmt.Println("下一步：mem review ls 复核自动采纳的记忆；整批回退先跑 mem review rollback --model-tag <tag> --dry-run 核对。")
 	}
 	return nil
 }

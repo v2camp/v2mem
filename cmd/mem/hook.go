@@ -164,6 +164,9 @@ func cmdHook(args []string) error {
 		// 积压触发：pending 到阈值就拉起一次判定（默认关，见 judge_hook.go）。
 		// 挂在观测写入之后，保证刚落的候选也在计数里。
 		maybeSpawnJudge(c.db, event)
+		// 周期关闭触发：Stop / SessionEnd 按 24h 冷却拉起 `maintain --stage=close`
+		// （只写周期文件，不删除；见 close_hook.go）。
+		maybeSpawnClose(c.db, event)
 		return nil
 	}
 

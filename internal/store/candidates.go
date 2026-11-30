@@ -91,6 +91,7 @@ type CandGCResult struct {
 	Deleted         int `json:"deleted"`
 	DeletedExpired  int `json:"deleted_expired"`
 	DeletedRejected int `json:"deleted_rejected"`
+	DeletedFailed   int `json:"deleted_failed"`
 }
 
 // DistillRun 是一次蒸馏的审计行。
@@ -509,17 +510,20 @@ func (s *Store) RejectCandidate(idOrPrefix string) (*Candidate, error) {
 	return &res.Candidate, nil
 }
 
-// GCCandidates 把超过 pendingAge 的 pending 标为 expired，并删掉超过 acceptedAge 的已采纳行。
+// GCCandidates 把超过 pendingAge 的 pending 标为 expired，并删掉超过 acceptedAge 的已定候选行。
 //
-// 不删 memories。默认 pending 14 天、accepted 保留 90 天。
+// 不删 memories。默认 pending 7 天、已定候选保留 7 天（与中间数据统一口径）。
 // 删行与清边同事务：edges.dst 没有外键（relaxEdgeDstFK 拆掉了 dst→memories），
 // 候选删后 dst 指向它的边就成孤边——对端回收在这里一并做掉。
+//
+// quarantined / withdrawn 不在这里删：它们只有在周期关闭、样本写成功后才由
+// GCTransientCandidates 回收，避免 manual `mem gc --candidates` 在没抽样本时删掉分歧证据。
 func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResult, error) {
 	if pendingAge <= 0 {
-		pendingAge = 14 * 24 * time.Hour
+		pendingAge = TransientRetention
 	}
 	if acceptedAge <= 0 {
-		acceptedAge = 90 * 24 * time.Hour
+		acceptedAge = TransientRetention
 	}
 	now := time.Now()
 	// 「标过期」与两条删除必须同事务：此前 UPDATE 独立提交，DELETE 失败时
@@ -555,11 +559,17 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 		return nil, err
 	}
 	// S13（§2.2 终态保留表）：rejected 带理由码与证据引用保留到到期，再随候选 GC
-	// 一起回收；与 accepted/expired 共用同一个 90 天窗口，避免两套「多久算老」。
-	// quarantined / withdrawn 不在任何删除条件里：前者等人工显式重放，后者供按版本
-	// 统计提示词质量，一律不自动删。
+	// 一起回收；与 accepted/expired 共用同一个窗口，避免两套「多久算老」。
 	deletedRejected, err := deleteCandidatesWithEdges(tx,
 		`status='rejected' AND decided_at IS NOT NULL AND decided_at < ?`,
+		now.Add(-acceptedAge).Unix())
+	if err != nil {
+		return nil, err
+	}
+	// failed 是「可重试但没人管」的中间态，同样按 7 天窗口回收；quarantined /
+	// withdrawn 是分歧样本来源，必须等周期样本写成功后才删（见 GCTransientCandidates）。
+	deletedFailed, err := deleteCandidatesWithEdges(tx,
+		`status='failed' AND decided_at IS NOT NULL AND decided_at < ?`,
 		now.Add(-acceptedAge).Unix())
 	if err != nil {
 		return nil, err
@@ -569,8 +579,31 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	}
 	return &CandGCResult{
 		Expired: int(expired), Deleted: int(deleted), DeletedExpired: int(deletedExpired),
-		DeletedRejected: int(deletedRejected),
+		DeletedRejected: int(deletedRejected), DeletedFailed: int(deletedFailed),
 	}, nil
+}
+
+// GCTransientCandidates 回收超过 cutoff 的 quarantined / withdrawn 候选（含孤边与
+// 候选证据引用），返回删除行数。
+//
+// 只由周期关闭在指标与样本都写成功后调用：这两种状态是周期样本的输入，样本没落盘
+// 就删等于把分歧证据丢掉。GCCandidates 刻意不包含它们，manual GC 因此不会误删。
+// 时间口径优先 decided_at（进入终态的时刻），历史行没有则退回 created_at。
+func (s *Store) GCTransientCandidates(cutoff int64) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	n, err := deleteCandidatesWithEdges(tx,
+		`status IN ('quarantined','withdrawn') AND COALESCE(decided_at, created_at) < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(n), nil
 }
 
 // deleteCandidatesWithEdges 先清 edges.dst 与候选证据引用、再删候选行（同事务）。

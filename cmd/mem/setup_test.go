@@ -88,6 +88,49 @@ func TestSetupNoticeMentionsScope(t *testing.T) {
 	}
 }
 
+// Task 12：告知必须描述真实行为 —— 自动 judge 带 apply 开关，会 accept/reject
+// 并写入未审核记忆；不再宣称影子，也不再指路已退役的 `mem judge --stats`。
+func TestSetupNoticeDescribesApplySemantics(t *testing.T) {
+	notice := setupNotice("claude", "claude@1+tpl1")
+	for _, want := range []string{
+		"accept/reject", "未审核",
+		"mem review ls", "mem review rollback --model-tag",
+		"mem setup --mode off", "MEM_NO_AUTOMATION=1",
+	} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("setupNotice 应包含 %q，got:\n%s", want, notice)
+		}
+	}
+	for _, bad := range []string{"mem judge --stats", "影子"} {
+		if strings.Contains(notice, bad) {
+			t.Errorf("setupNotice 不得再出现 %q，got:\n%s", bad, notice)
+		}
+	}
+}
+
+// 状态页的「下一步」同样只能指向复核/回退，不能指向退役命令。
+func TestSetupStatusNextStepPointsToReview(t *testing.T) {
+	p := setupHome(t)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(`{"mode":"cli","cli":"claude","model_tag":"claude@1+tpl1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdSetup([]string{"--status"}) })
+	if err != nil {
+		t.Fatalf("cmdSetup --status: %v", err)
+	}
+	for _, want := range []string{"mem review ls", "mem review rollback --model-tag"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("下一步应包含 %q，got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "mem judge --stats") {
+		t.Errorf("下一步不得指路退役命令，got:\n%s", out)
+	}
+}
+
 // 全失败：不写盘，但不是错误（可选步骤不阻塞安装），退出码 0。
 func TestSetupAllCandidatesFailLeavesNoConfig(t *testing.T) {
 	p := setupHome(t)
@@ -757,10 +800,13 @@ func TestSetupEnablesAutoSpawnAndExplainsIt(t *testing.T) {
 	if err != nil || c.AutoSpawn == nil || !*c.AutoSpawn {
 		t.Fatalf("setup 成功后应写入 auto_spawn=true，got %+v err=%v", c, err)
 	}
-	for _, want := range []string{"已开启", "关闭", "mem setup --mode off", "影子"} {
+	for _, want := range []string{"已开启", "关闭", "mem setup --mode off", "accept/reject", "未审核", "mem review ls", "mem review rollback --model-tag"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("告知应包含 %q，got:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "影子") || strings.Contains(out, "mem judge --stats") {
+		t.Errorf("告知不得再宣称影子或指路退役命令，got:\n%s", out)
 	}
 	if strings.Contains(out, "MEM_JUDGE_SPAWN 未设 1") {
 		t.Errorf("不应再让用户去设环境变量（宿主钩子不继承 shell），got:\n%s", out)

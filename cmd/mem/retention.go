@@ -21,29 +21,33 @@ import (
 )
 
 // 文件侧保留口径（常量 + 注释，不许散落魔法数）：
-//   - PlansAge 与候选/决策账的 90 天对齐：plans/*.jsonl 是批量裁决的回滚凭证，
+//   - PlansAge 与候选/决策账的 7 天对齐：plans/*.jsonl 是批量裁决的回滚凭证，
 //     凭证活得和它要回滚的账一样久（§2.2）。
 //   - BackupsKeep / BackupsAge：库快照按代数 + 年龄双条件轮转；归档备份目录按年龄。
+//     只留最近 1 代、且不超过 7 天。
 //   - SpawnMaxBytes 与 audit.MaxArchiveBytes 同一量级（5MiB），避免一处 5MiB、一处无限。
 //   - SpoolTmpAge 24h：seg-*.tmp 是「写了一半」的临时段，24h 未转成 .jsonl 即视为死段。
+//   - TransientAge 7 天：dead-letter / enhance / spawn.log.* / audit.jsonl.* / 旧周期文件。
 //   - CursorAge 30 天：cursor 年龄线；再叠加「transcript 已不存在 / 已完全消费」
 //     才删除（见 sweepRetentionFiles 第 (5) 步）。
 const (
-	plansRetention    = 90 * 24 * time.Hour
-	backupsKeep       = 3
-	backupsRetention  = 30 * 24 * time.Hour
+	plansRetention    = TransientRetention
+	backupsKeep       = 1
+	backupsRetention  = TransientRetention
 	spawnRotateBytes  = 5 << 20
 	spoolTmpRetention = 24 * time.Hour
+	transientAge      = TransientRetention
 	cursorReportAge   = 30 * 24 * time.Hour
 )
 
 // fileRetentionConfig 是文件侧保留口径，全部有默认值。
 type fileRetentionConfig struct {
-	PlansAge      time.Duration // plans/*.jsonl 回滚凭证，与候选/决策账一致的 90 天
+	PlansAge      time.Duration // plans/*.jsonl 回滚凭证，与候选/决策账一致的 7 天
 	BackupsKeep   int           // backup/ 保留代数
 	BackupsAge    time.Duration // backup/ 超过年龄也回收
 	SpawnMaxBytes int64         // spawn.log 轮转阈值
 	SpoolTmpAge   time.Duration // spool seg-*.tmp 安全回收年龄
+	TransientAge  time.Duration // dead-letter / enhance / 轮转归档 / 旧周期文件的保留期
 	CursorAge     time.Duration // transcript cursor 终态回收年龄线（30 天 + 完全消费）
 }
 
@@ -54,18 +58,33 @@ func defaultFileRetentionConfig() fileRetentionConfig {
 		BackupsAge:    backupsRetention,
 		SpawnMaxBytes: spawnRotateBytes,
 		SpoolTmpAge:   spoolTmpRetention,
+		TransientAge:  transientAge,
 		CursorAge:     cursorReportAge,
 	}
 }
 
 // fileSweepReport 是一次文件侧回收的预览/结果计数。
 type fileSweepReport struct {
-	Plans          int `json:"plans"`
-	Backups        int `json:"backups"`
-	SpawnRotated   int `json:"spawn_rotated"`
-	SpoolTmp       int `json:"spool_tmp"`
-	CursorsDeleted int `json:"cursors_deleted"`
-	CursorsListed  int `json:"cursors_listed"`
+	Plans           int `json:"plans"`
+	Backups         int `json:"backups"`
+	SpawnRotated    int `json:"spawn_rotated"`
+	SpawnArchives   int `json:"spawn_archives"`
+	SpoolTmp        int `json:"spool_tmp"`
+	SpoolDeadLetter int `json:"spool_dead_letter"`
+	Enhance         int `json:"enhance"`
+	AuditArchives   int `json:"audit_archives"`
+	Periods         int `json:"periods"`
+	CursorsDeleted  int `json:"cursors_deleted"`
+	CursorsListed   int `json:"cursors_listed"`
+}
+
+// deleted 汇总实际（或预览）删除的文件数，供 maintainReport.Disposed 使用。
+func (r *fileSweepReport) deleted() int {
+	if r == nil {
+		return 0
+	}
+	return r.Plans + r.Backups + r.SpawnArchives + r.SpoolTmp + r.SpoolDeadLetter +
+		r.Enhance + r.AuditArchives + r.Periods + r.CursorsDeleted
 }
 
 // olderThan 判断文件 mtime 是否早于 now-age。保留期未配置（<=0）时一律不删，
@@ -96,7 +115,7 @@ func sweepRetentionFiles(root string, now time.Time, cfg fileRetentionConfig, dr
 	var toDeleteDirs []string // 待删目录（backup/ 下的 evidence-gc-*）
 	rotateSpawn := false
 
-	// (1) plans/*.jsonl：批量裁决的回滚凭证，按与候选一致的 90 天回收。
+	// (1) plans/*.jsonl：批量裁决的回滚凭证，按与候选一致的 7 天回收。
 	planDir := filepath.Join(root, "plans")
 	planEntries, err := readDirIfExists(planDir)
 	if err != nil {
@@ -203,6 +222,66 @@ func sweepRetentionFiles(root string, now time.Time, cfg fileRetentionConfig, dr
 		return nil
 	})
 
+	// (6) spool/dead-letter：坏行/坏段原文保留 7 天供人工修复，超期回收。
+	deadLetterRoot := filepath.Join(spoolRoot, "dead-letter")
+	_ = filepath.WalkDir(deadLetterRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if olderThan(path, now, cfg.TransientAge) {
+			rep.SpoolDeadLetter++
+			toDelete = append(toDelete, path)
+		}
+		return nil
+	})
+
+	// (7) enhance/*.jsonl：正文改写归档，保留 7 天；只认顶层 .jsonl，不碰其它文件。
+	enhanceEntries, err := readDirIfExists(filepath.Join(root, "enhance"))
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range enhanceEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		p := filepath.Join(root, "enhance", e.Name())
+		if olderThan(p, now, cfg.TransientAge) {
+			rep.Enhance++
+			toDelete = append(toDelete, p)
+		}
+	}
+
+	// (8)(9) spawn.log.* / audit.jsonl.*：轮转归档超过 7 天回收。当前日志不动，
+	// 体量轮转仍由 rotateSpawnLog 与 internal/audit 负责，这里只清历史档。
+	rootEntries, err := readDirIfExists(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range rootEntries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		p := filepath.Join(root, name)
+		switch {
+		case isRotationArchive(name, "spawn.log"):
+			if olderThan(p, now, cfg.TransientAge) {
+				rep.SpawnArchives++
+				toDelete = append(toDelete, p)
+			}
+		case isRotationArchive(name, "audit.jsonl"):
+			if olderThan(p, now, cfg.TransientAge) {
+				rep.AuditArchives++
+				toDelete = append(toDelete, p)
+			}
+		}
+	}
+
+	// (10) periods/<period>.{metrics,samples}.md：按「最近 N 个周期」保留，
+	// 当前与上一周期永不删除。文件必须同时超 7 天才回收，避免刚补写的旧周期文件
+	// 在本轮被计数规则顺手删掉。
+	toDelete = append(toDelete, sweepOldPeriodFiles(root, now, cfg.TransientAge, rep)...)
+
 	// --dry-run：报告已就绪，直接返回，盘上一个字节都不改。
 	if dryRun {
 		return rep, nil
@@ -255,6 +334,91 @@ func readDirIfExists(dir string) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	return entries, nil
+}
+
+// isRotationArchive 判断 name 是否为 base 的数字后缀轮转档（spawn.log.1 / audit.jsonl.3）。
+// 只认纯数字后缀：spawn.log.tmp 之类的临时文件不在回收口径里。
+func isRotationArchive(name, base string) bool {
+	prefix := base + "."
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(name, prefix)
+	if suffix == "" {
+		return false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sweepOldPeriodFiles 收集超过「最近 N 个周期」且超 7 天的周期文件。
+//
+// metrics 保留最近 MetricsRetention 个周期，samples 保留最近 SamplesRetention 个；
+// 当前与上一周期无条件保留（避免在边界上把刚写出的文件按计数规则删掉）。
+// 只计数不删除，物理删仍由调用方统一执行（dry-run 天然零写）。
+func sweepOldPeriodFiles(root string, now time.Time, age time.Duration, rep *fileSweepReport) []string {
+	dir := filepath.Join(root, "periods")
+	entries, err := readDirIfExists(dir)
+	if err != nil {
+		return nil
+	}
+	type periodFile struct {
+		path   string
+		period string
+	}
+	var metrics, samples []periodFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, periodMetricsSuffix):
+			p := strings.TrimSuffix(name, periodMetricsSuffix)
+			if _, _, err := parsePeriodID(p); err == nil {
+				metrics = append(metrics, periodFile{filepath.Join(dir, name), p})
+			}
+		case strings.HasSuffix(name, periodSamplesSuffix):
+			p := strings.TrimSuffix(name, periodSamplesSuffix)
+			if _, _, err := parsePeriodID(p); err == nil {
+				samples = append(samples, periodFile{filepath.Join(dir, name), p})
+			}
+		}
+	}
+	current := periodID(now)
+	previous := ""
+	if start, _, err := periodRange(current); err == nil {
+		previous = periodID(start.Add(-time.Second))
+	}
+
+	var out []string
+	for _, group := range []struct {
+		files []periodFile
+		keep  int
+	}{
+		{metrics, MetricsRetention},
+		{samples, SamplesRetention},
+	} {
+		sort.Slice(group.files, func(i, j int) bool { return group.files[i].period > group.files[j].period })
+		keep := make(map[string]bool, group.keep+2)
+		for i, f := range group.files {
+			if i < group.keep || f.period == current || f.period == previous {
+				keep[f.period] = true
+			}
+		}
+		for _, f := range group.files {
+			if keep[f.period] || !olderThan(f.path, now, age) {
+				continue
+			}
+			rep.Periods++
+			out = append(out, f.path)
+		}
+	}
+	return out
 }
 
 // rotateSpawnLog 把当前 spawn.log 轮转为 .1 并重建空文件（与 audit.rotate 同口径）。
@@ -320,7 +484,7 @@ func runRetention(st *store.Store, dbPath string, dryRun bool, backupRoot string
 	if err != nil {
 		return nil, err
 	}
-	cand, err := st.GCCandidates(14*24*time.Hour, 90*24*time.Hour)
+	cand, err := st.GCCandidates(TransientRetention, TransientRetention)
 	if err != nil {
 		return nil, err
 	}
@@ -386,14 +550,16 @@ func printRetentionReport(c common, r *retentionResult) error {
 		}
 		fmt.Printf("备份根：%s\n", shown)
 	}
-	fmt.Printf("文件侧：plans %d，backup %d，spawn.log 轮转 %d，spool .tmp %d，cursor 报数 %d（删除 %d）\n",
-		rep.Plans, rep.Backups, rep.SpawnRotated, rep.SpoolTmp, rep.CursorsListed, rep.CursorsDeleted)
+	fmt.Printf("文件侧：plans %d，backup %d，spawn 轮转 %d / 归档 %d，spool .tmp %d / dead-letter %d，enhance %d，audit 归档 %d，periods %d，cursor 报数 %d（删除 %d）\n",
+		rep.Plans, rep.Backups, rep.SpawnRotated, rep.SpawnArchives, rep.SpoolTmp,
+		rep.SpoolDeadLetter, rep.Enhance, rep.AuditArchives, rep.Periods, rep.CursorsListed, rep.CursorsDeleted)
 	if db == nil {
 		fmt.Println("库侧：dry-run 跳过（GCCandidates / GCTerminalBundles / GCCommitDecisions 无预览模式）")
 		return nil
 	}
-	fmt.Printf("库侧：候选 过期%d/删已采纳%d/删过期%d/删已拒%d，完成 Bundle %d（items %d，引用保护跳过 %d），孤立决策 %d\n",
-		db.Candidates.Expired, db.Candidates.Deleted, db.Candidates.DeletedExpired, db.Candidates.DeletedRejected,
+	fmt.Printf("库侧：候选 过期%d/删已采纳%d/删过期%d/删已拒%d/删失败%d，完成 Bundle %d（items %d，引用保护跳过 %d），孤立决策 %d\n",
+		db.Candidates.Expired, db.Candidates.Deleted, db.Candidates.DeletedExpired,
+		db.Candidates.DeletedRejected, db.Candidates.DeletedFailed,
 		db.Bundles.Bundles, db.Bundles.Items, db.Bundles.SkippedReferenced, db.Decisions.Deleted)
 	return nil
 }

@@ -86,16 +86,16 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
 | **R5** | 观测落库 | 窗口内 `obs-append` 数 | ≥1 | — | — |
 | **R6** | 库规模 | `mem stats` 总条数（全库各数据表之和，见「按表」行）vs 上次快照 | 未下降 | 下降 | — |
 | **R7** | spool 积压 | `spool/**/seg-*.jsonl` 数 **加上** `*.jsonl.processing` 数（后者是 drain 已认领、未读完的段，与 `evidence.isSpoolSegment` 同口径；detail 另读窗口内 `mode=spool-drain` 的 `failed` 区分「下次会补写」与「重试已跑但没消化」）。坏行/坏段进 `spool/dead-letter`，不随正常段计数 | 0 | 1–3 | >3 |
-| **R8** | 候选积压 | `mem review ls --state all --json` 的 `states.pending` 按 `project` 分组后的**单工程** `reviewable != false` 条数；**判级取各工程最大值**，标题另报可裁决议总数（两个数并列，避免「5 条散在 3 个工程」被读成 2 条）。不可裁决的（过程叙述/助手偏好）单独报数，不计入 | ≤5 | 6–15 | >15 |
+| **R8** | 候选积压 | `mem review ls --state all --json` 的 `states.pending` 中 `reviewable != false` 的项按 `project` 分组，取**每工程最老 pending 年龄**；**判级取各工程最大值，跨工程不相加**。候选条数只作标题/detail（标题并列可裁决议总数，detail 列每工程条数与最老年龄），不再单独判级。不可裁决的（过程叙述/助手偏好）单独报数，不计入 | ≤3 天 | >3 天 | >6 天 |
 | **R9** | 候选内容质量 | `review ls --state all --json` 的 pending 项 `content` 中载荷残留条数，两种形态都算：transcript 原始 JSON（`{"id"…}`/`{"type"…}`）与工具载荷文本（`Grep {`/`Shell {` 等工具名 + 对象字面量开头） | 0 | 1–3 | >3 |
 | **R10** | 写侧延迟 | 窗口内 `stop` 的 `ms` 均值（无样本记 `INFO`） | <1000ms | 1000–3000ms | >3000ms |
 | **R11** | WAL 高水位 | `mem.db-wal` 字节数 / 4096（无 -wal 记 0）；量的是**文件高水位**，不是积压量 | ≤1000 帧 | 1001–2000 | >2000 |
 | **R12** | 写侧自动决策链路 | 窗口内 `obs-append` → `event=distill`（按 `provider` 分流 rules / 其他）→ 失败状态数 → `accept` / `reject` 计数；只读 `audit.jsonl` + `mem eval activity --json`，并只读对账库内 `distill_runs`（生产写侧 `maintain --stage=proposal` 只写 run、不产 audit distill，审计侧 0 不等于断链，run 计数仅入详情不改判级） | 有蒸馏且失败 0 | 断链或失败 1–3 | 失败 >3 |
 | **R13** | 注入体量 | 窗口内读侧（`session-start` / `prompt-submit` / `pre-compact`）审计记录 `inject_bytes` 的**最大值**（无样本记 `INFO`） | ≤3600 | 3601–8000 | >8000 |
 | **R14** | 归档体量 | `~/.v2mem/evidence` 下文件数与总字节（`find` / `du`，只读）；detail 附 `mem stats --json` 的 `size_bytes` 作对照 | ≤512MiB | >512MiB | —（不设 FAIL，见依据） |
-| **R15** | 候选 TTL | `mem review ls --state all --json` 的 pending 项 `created_at` 超过 **14 天**的条数；**只报不处置**：超期报 WARN 并给手工命令与复核提示，状态迁移/删除归维护入口或人工（终态物理删除走 `mem gc --retention`，S13） | 0 条超期 | 有超期（只报不处置） | — |
+| **R15** | 候选年龄 | `mem review ls --state all --json` 的 pending 项最老 `created_at` 年龄（全部 pending，含不可裁决）；**只报不处置**：超 3 天报 WARN、超 6 天报 FAIL 并给手工命令，状态迁移/删除归维护入口或人工（周期清理走 `mem maintain --stage=close`，终态物理删除走 `mem gc --retention`，S13） | ≤3 天 | >3 天 | >6 天 |
 | **R16** | 维护可见性 | `mem stats --json` 顶层 `backlog` 的 `open_bundles` / `last_maintain_ok_age_seconds` / `bundles_isolated`（复用同一次 stats 调用，不额外读写）；只判级不处置 | 无积压，或有积压但 24h 内维护成功 | 有积压且（从未维护或 `last_maintain_ok_age_seconds` > **24h**），或 `bundles_isolated` > 0；detail 给 `mem maintain --catch-up` | —（不设 FAIL，维护滞后不是数据损失） |
-| **R17** | 证据准入 SLA | `mem stats --json` 顶层 `backlog` 的 `evidence_backlog_sources` / `oldest_unconsumed_evidence_age_seconds`（复用同一次 stats 调用，不新增 sqlite 调用或 CLI）；只判级不处置 | 无未消费源，或最老未消费证据 ≤ **15 天** | > 15 天（1296000 秒）；detail 给 `mem maintain --catch-up` | —（不设 FAIL，休眠期豁免） |
+| **R17** | 证据准入 SLA | `mem stats --json` 顶层 `backlog` 的 `evidence_backlog_sources` / `oldest_unconsumed_evidence_age_seconds`（复用同一次 stats 调用，不新增 sqlite 调用或 CLI）；只判级不处置 | 无未消费源，或最老未消费证据 ≤ **3 天** | > 3 天（259200 秒）；detail 给 `mem maintain --stage=close` / `--catch-up` | > 7 天（604800 秒）；休眠期豁免写进 detail |
 
 阈值依据（不凭空定）：
 
@@ -138,16 +138,19 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
   「按工程」行缺失（旧版 `mem stats` / 测试 stub）或审计无 `project` 字段时退回全局口径，
   不把未知工程当冷启动，避免静默判 `PASS`。
 - **库 20 条 / 评测 20 样本**：`mem audit` 自己提示「可评测样本 ≥20 再下结论」，同一口径沿用。
-- **R8 的 15**：候选是隔离区，长期不处理会让下次蒸馏覆盖判断；经验值，可随实测调整。
-  **分组口径（2026-11-09）**：阈值按**单个 `project`** 计，跨工程候选不相加，窗口值取各工程计数的
+- **R8 的 3 / 6 天（2026-11-30 改年龄口径）**：7 天中间数据保留生效后，候选的威胁不是「多」而是
+  「老到下一次周期关闭就被清掉」，所以主判据改成**每工程最老可裁决 pending 的年龄**：
+  PASS ≤3 天 / WARN >3 天 / FAIL >6 天。条数只作标题与 detail（并列可裁决议总数与每工程分布），
+  不再单独判级；R8 与 R15 用同一组 3/6 天，避免两处口径漂移。
+  **分组口径（2026-11-09）**：年龄按**单个 `project`** 计，跨工程不相加，窗口值取各工程最老年龄的
   **最大值**（任一工程越线即按该级判）。理由：库本就全局、`project` 是列，别的项目候选是各自会话的
   合法蒸馏产物；旧口径把它们全局累加，会诱导「在 A 工程会话里把 B 工程候选 reject 掉」的误诊
   （[`design-write-governance.md`](./design-write-governance.md) §12）。`mem review ls --state pending` 与 MCP
-  `review_ls` 提供就近查看（投影带 `project` / `content`）。R9 的采集同步改读
+  `review_ls` 提供就近查看（投影带 `project` / `content` / `created_at` / `reviewable`）。R9 的采集同步改读
   `review ls --state all --json` 的 `content`，检测式与旧版
   `grep '\{"(id|parentId|callId|type)"'` 等价，**判定语义与阈值均未变**。
   `review ls --state all --json` 不可解析时 R8/R9 按 `WARN` 观察，不静默判 `PASS`。
-  **只数可裁决（2026-11-20）**：阈值 5/15 未变，**计量对象**改为「现行准入判据下仍可裁决的 pending」。
+  **只数可裁决（2026-11-20）**：**计量对象**是「现行准入判据下仍可裁决的 pending」，条数只作 detail。
   起因：助手准入判据 2026-11-17 才落到写侧，此前入库的行按定义都没过这道门——本机 50 条 pending 里
   17 条是同一台 cron 的进度汇报、8 条是助手过程叙述、6 条是巡检报告本身。把它们当「待办」，
   R8 会长期 `FAIL` 且 §5 的处置不可执行：它不是没人裁决，是**不可裁决**。
@@ -155,7 +158,7 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
   对每条打分（CLI 在 `review ls` 投影里补算），与写侧共用同一套规则（`assistantDurable` / 助手不产 preference），脚本里不另写正则。
   认定规则：`attributed_to=user` 一律可裁决；`assistant` 须过准入判据且非 `preference`；
   来源为空（判据落地前的旧行）按可裁决处理，不替人下结论。
-  旧行**不删不改**，`mem review ls --state pending` 照常可见，并按 R15 的 TTL 自然过期；
+  旧行**不删不改**，`mem review ls --state pending` 照常可见，并按 R15 的年龄判据进入保留窗口；
   detail 固定报出「另有 N 条不可裁决」，口径修正不等于静默丢弃。
   **脚本与二进制需同批发布**：本版 `review ls` 投影带 `project` / `content` / `created_at` /
   `reviewable`；旧二进制的 pending 项缺这些键时 R8/R9/R15 会降级，重建 `mem` 后恢复。
@@ -287,27 +290,24 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
     判据只量落盘量，不量语义。主库 `size_bytes` 仅作对照——主库与归档通常同源增长（观测行），
     但主库会因 freelist 复用而平台化，归档不会。
   - **不随冷启动降级**：它是累计量，与库里有几条记忆无关。（R15 同样不写库，只报不处置，见下条。）
-- **R15 的 14 天与「只报不处置」（2026-11-17 新增，2026-11-25 S3 收口；2026-11-26 S13 补终态出口口径）**：TTL 阈值不是新定的，
-  是照抄 `GCCandidates` 的默认值（`internal/store/candidates.go:380`，`cmd/mem/main.go`
-  传入 `14*24h` / `90*24h`）。加这条判据的原因是**机制存在但没人执行**：
+- **R15 的 3 / 6 天与「只报不处置」（2026-11-17 新增，2026-11-30 改年龄口径）**：7 天中间数据保留生效后，
+  候选的过期不再是「旧 TTL 有没有被跑」，而是**最老 pending 距离 7 天清理线还有多久**：
+  PASS ≤3 天 / WARN >3 天 / FAIL >6 天，与 R8 同源。加这条判据的原因是**机制存在但没人执行**：
   2026-11-17 实测本机 2 条 11-02 候选已超期 14.8 天仍是 `pending`，`crontab` 与
   `LaunchAgents` 均无调度，而 `mem gc --candidates` 只有手工入口——TTL 形同虚设，
-  且失效是**静默的**（不报错，只是永不生效），表现为 pending 只增不减、R8 长期 FAIL。
+  且失效是**静默的**（不报错，只是永不生效），表现为 pending 只增不减、R8 长期告警。
   - **巡检只读，处置归维护**：`design-data-lifecycle.md` §3 把状态迁移与物理删除划给
-    `mem maintain`（或人工），巡检只判级。`GCCandidates` 还含一条「删 90 天以上 accepted 行」
-    的 `DELETE`，不可逆，属 §12.5 要人判的那一类——让一个自称只读的定时脚本执行它，
-    等于把不可逆决策藏进 cron。故 R15 超期时只报 `WARN`，detail 给手工命令与
-    「先复核 90 天前的已采纳行」的静态提示，**不查 accepted、不调 gc**。
-  - **S13 终态出口与 R15 的分工（2026-11-26）**：`mem gc --retention`（默认关）是
-    rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账的**物理删除**出口，与
-    `gc --candidates` 的 pending→expired **状态迁移**是两条路——先迁移、复核后再物理删。
-    R15 的 TTL_DAYS=14 定值不漂移：它只量「过期机制有没有被跑」，detail 里只**提示**
-    这条命令，巡检本身仍不执行任何写操作。注意它对 R14 零影响：`--retention` 只清库内
-    完成账行（evidence_bundles），不删归档文件，归档落盘量照旧只增不减。
+    `mem maintain`（或人工），巡检只判级。候选的物理删不可逆，属 §12.5 要人判的那一类——
+    让一个自称只读的定时脚本执行它，等于把不可逆决策藏进 cron。故 R15 越线时只报级别，
+    detail 给 `mem maintain --stage=close`（先写周期文件再按 7 天清理，可先 `--dry-run` 预演），
+    **不查 accepted、不调 gc**。
+  - **S13 终态出口仍独立（2026-11-26）**：`mem gc --retention`（默认关）负责 rejected /
+    完成 Bundle / 孤立决策账的**物理删除**，与周期关闭是两条路；R15 的 detail 只**提示**
+    这条命令，巡检本身仍不执行任何写操作。它对 R14 零影响：`--retention` 只清库内完成账行
+    （evidence_bundles），不删归档文件，归档落盘量照旧只增不减。
   - 为什么不在 hook 里自动处置：`design-write-governance.md` §12.5 已否决「挂 `SessionStart`
     自动过期」——撞 hooks 只读护栏、污染 R3 读侧延迟口径、且用户看不见。
-  - 判级无 `FAIL` 档：`WARN` 的含义是「有超期候选待人处置」，需要人知道一次；
-    处置后下一窗口回 `PASS`。
+  - 判级有 `FAIL`：>6 天意味着下一次周期关闭就可能清掉，需要人先复核；处置后下一窗口回落。
   - 巡检没有写开关：只读是默认且唯一的行为。
 
 - **R16 的 24h 与「不设 FAIL」（2026-11-25 S8 新增）**：阈值不是新定的——S4 已经把
@@ -328,16 +328,16 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
   - **不随冷启动降级**：它量的是调度水位，与库里有多少条记忆无关（见 §4）。
   - **detail 附 R17 未消费证据读数**：backlog 可读时带一句源数与最老年龄，只作交叉观察，不改变 R16 级别。
 
-- **R17 的 15 天与「不设 FAIL」（2026-11-27 新增）**：阈值不是新定的——照抄
-  [`design-data-lifecycle.md`](./design-data-lifecycle.md) §5 的处理 SLA：活跃期证据从准入到准出不积压超过
-  **15 天（1296000 秒）**。同一节明确**休眠期（无会话/宿主退出/关机）不计入承诺**，唤醒后追赶并可如实显示超期，
-  故与 R16 同一取舍：只设 PASS / WARN，**不设 FAIL**（数据风险由 §8 与备份承接，不由巡检承接）。
+- **R17 的 3 / 7 天（2026-11-27 新增，2026-11-30 改年龄口径）**：与 7 天中间数据保留对齐——
+  活跃期证据从准入到准出若拖到过滤窗口之外，会先被周期关闭清掉，故
+  PASS ≤3 天 / WARN >3 天 / FAIL >7 天。**休眠期（无会话/宿主退出/关机）不计入承诺**，
+  唤醒后追赶并可如实显示超期，这一豁免写进 detail，不据此放宽判级。
   - **单一只读来源**：`evidence_backlog_sources` / `oldest_unconsumed_evidence_age_seconds` 都取自同一次
     `mem stats --json` 顶层 `backlog`，**不新增 sqlite 调用或 CLI**，不写库、不改配置。
   - **无未消费源判 PASS**：即使年龄字段残留旧值也以源数为准；有源但年龄字段读不到时按 WARN 未核查，
     绝不静默判 PASS（同 R16）。
-  - **detail 给人工命令**：报未消费源数、最老年龄（天/小时）与 `mem maintain --catch-up`；
-    巡检只报不执行，超期时按 §5 R17 由人工追账。
+  - **detail 给人工命令**：报未消费源数、最老年龄（天/小时）与 `mem maintain --stage=close` /
+    `mem maintain --catch-up`；巡检只报不执行，超期时按 §5 R17 由人工追账。
   - **不随冷启动降级**：它量的是证据流水位，与库里有多少条记忆无关（见 §4）。
 
 > 积压原始读数见 `mem stats --json` 顶层 `backlog`，口径见 `design-data-lifecycle.md` §3.2；巡检只判级。
@@ -362,7 +362,7 @@ B 工程刚起步」不会被混算成一个 FAIL。
 
 **例外只覆盖 R2 / R4。** R9、R10、R11、R12、R13、R14、R15、R16、R17 不降级：候选载荷残留是输入过滤失效、写侧延迟
 是同步 hook 的耗时、WAL 高水位是文件量级、写侧决策断链是自动链路没推进、注入体量是
-单次注入的字节数、归档体量是累计落盘量、候选 TTL 是「到期未过期」的机制失效、维护可见性是调度水位与最后成功时间的差、
+单次注入的字节数、归档体量是累计落盘量、候选年龄是 7 天保留的墙钟水位、维护可见性是调度水位与最后成功时间的差、
 证据准入 SLA 是休眠期豁免后的墙钟水位，都与库里有多少条记忆无关，冷启动期同样应报。R12 的 `INFO` 是「窗口内无 `obs-append` 样本」，
 与 R3 / R10 / R13 的「无样本」同类，**不是**本节的降级。
 
@@ -380,16 +380,16 @@ B 工程刚起步」不会被混算成一个 FAIL。
 | I2 掉到 1–3 | 宿主升级覆盖配置 | 重跑 `mem init --harness workbuddy`（幂等、带备份） |
 | I5 = WARN（`ExecEnv: Sandbox`） | Trae 钩子跑在沙箱，`~/.v2mem` 禁写 | Hooks 面板运行方式改「本地自动运行」；或在沙箱配置放行 `~/.v2mem` |
 | I3 缺失 | 连接器开关被关 | 连接器管理页重新开启；**不影响 R 组**，hook 与 MCP 相互独立 |
-| R8 候选积压 | 隔离区长期未裁决 | 先看 detail 里的**按工程分组**计数，在**对应工程的会话里**就近裁决：`mem review ls --state pending --json` 先分清哪些可裁决（`reviewable=false` 的是过程叙述/助手偏好，别逐条 reject，交给 R15 的 TTL），需要单条动作时再 `mem accept` / `mem reject`（兼容保留命令）。不要跨工程批量 reject。**failed 不是终态**（还在重试队列里）：上游修好后用 `mem review requeue --all-failed` 放回 pending 重判，不要等 TTL 把可救的候选拖过期 |
+| R8 候选积压 | 隔离区长期未裁决，最老已逼近 7 天保留线 | 先看 detail 里的**按工程分组**条数与最老年龄，在**对应工程的会话里**就近裁决：`mem review ls --state pending --json` 先分清哪些可裁决（`reviewable=false` 的是过程叙述/助手偏好，别逐条 reject，交给 R15 的年龄判据），需要单条动作时再 `mem accept` / `mem reject`（兼容保留命令）。不要跨工程批量 reject。**failed 不是终态**（还在重试队列里）：上游修好后用 `mem review requeue --all-failed` 放回 pending 重判，不要等 7 天保留把可救的候选清掉。最老已超 6 天时别再等：由人工执行 `mem maintain --stage=close`（先写周期文件再清理） |
 | R9 载荷残留 | 蒸馏输入未按准入过滤 | 先修 `internal/proposal` 的 `Eligible` 判据（`distillOne` 旧轨已随 S12 退役，输入过滤全在 proposal 链路），再逐条 `mem reject` 清存量；只清不修会在下个窗口复现 |
 | R10 写侧延迟越线 | 单次 `Stop` 补写 transcript 过多，每条证据各做一次归档 fsync | 先看窗口内 `stop` 条数与 transcript 增量；实测瓶颈是 `writeArchive` 的逐条 fsync（占 88%），DB 事务仅占 12%，故**批量事务不是治本手段**。治本方案见 [`design-write-batch.md`](./design-write-batch.md)（批量归档，P2 已实现，P3 已转正默认开启）：回滚可设 `MEM_EVIDENCE_BATCH=0`；实测 N=93 由 925ms 降到 58ms。**2026-11-19 复核：批量开启后生产仍约 15ms/行（748 行 9 秒），设计验收的 0.6ms/行只在小样本上成立**，故 Stop 侧另有 8s 时间预算（`transcriptStopBudget`）：超预算停在块边界、游标只推进到该处、下一次 Stop 续传，这是 20s 硬超时下的兜底，开关只算优化。`PRAGMA wal_checkpoint(TRUNCATE)` 只回收 WAL、与延迟无因果；**不要**删除归档或观测行来降耗时。注意 `Stop` hook `timeout=20s`，接近上限会阻断宿主会话 |
 | R11 WAL 高水位越线 | 文件不缩是常态（passive checkpoint 不收缩 `-wal`），先判是否真有滞留 | 先取三元组：`sqlite3 ~/.v2mem/mem.db "PRAGMA wal_checkpoint(PASSIVE);"`（或 `PRAGMA wal_checkpoint;`）并记下 `(busy, log, checkpointed)`——`log == checkpointed` 即无滞留，帧数只是历史高水位，**不必**清。确有滞留（`busy=1` 说明有长读事务）再查各 harness 的 `mem mcp` 长连，确认后 `PRAGMA wal_checkpoint(TRUNCATE);` 回收文件。**不要**手工删除 `mem.db-wal`——里面有尚未落盘的已提交事务；也**不要**把 R11 的帧数当作 R3 延迟的证据 |
 | R12 写侧决策断链 / 失败 | 自动蒸馏没推进，或蒸馏落了失败状态 | **只读诊断，不要重跑 `mem distill` 掩盖问题**。断链（`obs-append` 有量但 `event=distill=0`）：核对 `MEM_NO_AUTOMATION` 总闸是否被导出（S12 后它是唯一自动化开关，SessionStart 的 proposal spawn 是唯一常规写侧路径），查宿主 stderr 有无 `startDistillProc` 失败；再跑 `sqlite3 -readonly ~/.v2mem/mem.db "SELECT status,error,attempt,started_at FROM distill_runs ORDER BY started_at DESC LIMIT 20;"` 看是否真的没落 run。失败态：查 `distill_runs` 的 `error` / `attempt` 与 `evidence_bundles` 是否 `backlog` / `quarantined` 挡住后续窗口。detail 里 `rules=0` 但其他 provider 有量属正常（远端成功），不要据此回滚；detail 里零裁决 → 按 §5 R8 在对应工程会话就近裁决。quarantined 是人工出口，不计失败率；用 mem distill --quarantined 查看、--requeue 回捞 |
 | R13 注入体量越线 | 预算被调高，或 `session-start` 类码表膨胀 | 先查是否有人把 `MEM_PRECOMPACT_BUDGET` 或其他预算变量调高（`pre-compact` 单独读这个环境变量，见 `cmd/mem/hook.go:156-161` 的 `positiveEnvInt` 分支）；再查 `session-start` 的类码表是否膨胀——它恒定注入、不随库增长，是体积主项。确认是有意为之就调阈值并留记录，**不要**靠删记忆来降体积 |
 | R14 归档体量越线 | 归档增长快于观测保留策略 | 先分因：① **量增长**（文件数与字节同步涨）→ 按下面两步回收，再裁决保留策略；② **单条体积异常**（字节涨、文件数不涨）→ 查 `observeRawMaxRunes`（`cmd/mem/observe.go:34`，32000 rune 上限）是否被抬高，或单条 transcript 本身变大。**回收只有一条路**：先 `mem gc --obs`（删观测行）再 `mem gc --evidence`（删已无观测引用的段与磁盘文件），两条合跑即同一轮生效；`--evidence` 有 1h 写入保护期。单跑 `--evidence` 在观测未回收时释放 0 字节——**不要**据此认为功能失效。**不要**直接删 `~/.v2mem/evidence`：里面是 `memory_evidence` 的溯源目标，删了记忆的证据链就指向空处。确认接受现状就上调阈值并在提交信息里写明原因 |
-| R15 候选超期 | TTL 从未被执行 | 巡检**只报不处置**。先复核 90 天前的已采纳行：`sqlite3 -readonly ~/.v2mem/mem.db "SELECT id,created_at,project,substr(content,1,60) FROM candidates WHERE status='accepted' AND created_at < strftime('%s','now','-90 days');"`——`gc --candidates` 会连带删除它们、不可逆；确认后再手工执行 `mem gc --candidates -db ~/.v2mem/mem.db`（pending → expired，行仍在库）。终态**物理删除**是另一条路：`mem gc --retention`（S13，默认关；rejected 90 天 / 完成 Bundle 30 天 / 孤立决策账 / 超龄 plans，删前自动备份）。**不要**为了消掉 WARN 去删 `candidates` 行——`expired` 是可查状态，删了不可逆 |
+| R15 候选年龄越线 | pending 逼近 7 天保留线 | 巡检**只报不处置**。先复核最老的那批 pending（`mem review ls --state pending --json`），能裁决的就地裁决；确认不放回的，执行 `mem maintain --stage=close`（先写周期文件再按 7 天清理，可先 `--dry-run` 预演）。终态**物理删除**是另一条路：`mem gc --retention`（S13，默认关，删前自动备份）。**不要**为了消掉告警去手工删 `candidates` 行——`expired` 是可查状态，删了不可逆 |
 | R16 维护滞后 / 有积压且有隔离 | `mem maintain` 没被触发，或持续故障后没人追账 | 巡检**只报不处置**。先看 backlog 的 `open_bundles` 与 `bundles_isolated`：有隔离则按 §5 R12 查 `evidence_bundles` 的失败原因、修复后 `mem distill --quarantined` 查看；随后执行 `mem maintain --catch-up` 连续追账（幂等，重复跑不会重复提交），再 `mem stats --json` 确认 `last_maintain_ok_age_seconds` 回落。**不要**为了消掉 WARN 去删 Bundle 行或改 `maintain:last_ok`——前者会跳过证据，后者会把「没维护」伪装成「维护过」 |
-| R17 证据准入超 SLA | 活跃期证据未在 15 天内消费；或休眠唤醒后尚未追赶（超期可如实显示，不承诺无人运行时消灭） | 巡检**只报不处置**。先看 backlog 的 `evidence_backlog_sources` 与 `oldest_unconsumed_evidence_age_seconds`：确认项目近期是否有会话（休眠期豁免，见 §3 R17）；活跃期超期则执行 `mem maintain --catch-up` 追账（幂等），再 `mem stats --json` 确认最老年龄回落。**不要**为消掉 WARN 手工删证据归档或改水位；不设 FAIL 的依据见 §3 R17 |
+| R17 证据准入超 SLA | 活跃期证据未在 3 天内消费，最老已超 7 天；或休眠唤醒后尚未追赶（超期可如实显示，不承诺无人运行时消灭） | 巡检**只报不处置**。先看 backlog 的 `evidence_backlog_sources` 与 `oldest_unconsumed_evidence_age_seconds`：确认项目近期是否有会话（休眠期豁免，见 §3 R17）；活跃期超期则执行 `mem maintain --stage=close`（周期关闭会一并消费与清理）或 `mem maintain --catch-up` 追账（幂等），再 `mem stats --json` 确认最老年龄回落。**不要**为消掉告警手工删证据归档或改水位 |
 
 处置完成后重跑一次脚本确认级别回落，**不要**在未确认前反复改配置。
 
@@ -404,11 +404,11 @@ B 工程刚起步」不会被混算成一个 FAIL。
   `--quiet` 只输出非 PASS 项，`--json` 供机器消费。
   R12 额外调用的 `mem eval activity --json` 只读 `audit.jsonl`（`cmdEvalActivity` 不打开数据库），
   不写审计、不写库；该命令不可用时 R12 仍按审计独立判级。
-- R15 超期只报 `WARN` 并给手工命令：状态迁移与物理删除归 `mem maintain` 或人工，
+- R15 越线只报级别（`WARN` / `FAIL`）并给手工命令：状态迁移与物理删除归 `mem maintain` 或人工，
   巡检不替人做不可逆决策；只读是默认且唯一的行为，没有需要关掉的写路径。
 - R16 同样只报：detail 里的 `mem maintain --catch-up` 是给人执行的命令，巡检不调用它；
   积压与最后维护时间都取自同一次 `mem stats --json`，不额外开库、不写状态。
-- R17 同样只报：detail 里的 `mem maintain --catch-up` 是给人执行的命令，巡检不调用它；
+- R17 同样只报：detail 里的 `mem maintain --stage=close` / `--catch-up` 是给人执行的命令，巡检不调用它；
   未消费源数与最老年龄取自同一次 `mem stats --json` 的 `backlog`，不新增 sqlite 调用或 CLI、不写状态。
 - 告警口径：只有 `FAIL` 需要人介入；`WARN` 观察，`INFO` 忽略。
 

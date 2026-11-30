@@ -3,6 +3,7 @@ package recall
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/v2camp/v2mem/internal/store"
@@ -87,6 +88,40 @@ func TestQueryWithRealStoreOverfetchQuotaAndTrace(t *testing.T) {
 	}
 	if res.TraceID == "" || res.TraceError != "" {
 		t.Fatalf("轨迹写入应成功: %+v", res)
+	}
+}
+
+// read_traces 落库的 query 必须已打码：这是中间数据里最容易被长期留存的一段。
+func TestQueryReadTraceScrubsSecrets(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "mem.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Add(store.AddInput{
+		Content: "ALPHA 部署脚本放在 scripts 目录", Kind: "decision",
+		Project: "demo", Source: "test",
+	}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	secret := "sk-live-abcdef123456"
+	res, err := Query(st, QueryOptions{
+		Query:   "ALPHA 部署 api_key=" + secret + " 报错",
+		Project: "demo", Scope: "current", Limit: 3, SessionID: "s",
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if res.TraceID == "" {
+		t.Fatalf("轨迹应落库: %+v", res)
+	}
+	tr, _, err := st.GetReadTrace(res.TraceID)
+	if err != nil {
+		t.Fatalf("GetReadTrace: %v", err)
+	}
+	if strings.Contains(tr.RawQuery, secret) || strings.Contains(tr.FocusQuery, secret) {
+		t.Fatalf("read_traces 不得含明文密钥，got raw=%q focus=%q", tr.RawQuery, tr.FocusQuery)
 	}
 }
 
