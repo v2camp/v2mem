@@ -237,8 +237,11 @@ for field in evidence_backlog_sources oldest_unconsumed_evidence_age_seconds; do
 done
 stats_calls="$(grep -Fc '"$MEM_BIN" stats --json' "$SCRIPT")"
 [ "$stats_calls" -eq 1 ] || fail "mem stats --json 应只调用一次（R17 必须复用），实际 ${stats_calls} 次"
-if grep -q 'sqlite3' "$SCRIPT"; then
-  fail "脚本引入 sqlite3 调用（R17 必须只用 stats --json）"
+# R17 段内不许另起 sqlite / CLI；R12 的库内 distill_runs 只读对账是合法例外（见 ④b），
+# 不能因为脚本别处有 sqlite3 就误判 R17 违规（816658c 引入 R12 对账后此断言曾整体失效）。
+r17_block="$(sed -n '/^# R17 证据准入 SLA/,/^# ---------- 输出 ----------/p' "$SCRIPT")"
+if printf '%s\n' "$r17_block" | grep -q 'sqlite3'; then
+  fail "R17 段引入 sqlite3 调用（R17 必须只用 stats --json；R12 的 distill_runs 只读对账除外）"
 fi
 # 无 FAIL 档：文档 FAIL 列是「—...」，脚本也无 add R17 FAIL。
 r17_fail_col="$(printf '%s' "$r17_row" | awk -F'|' '{gsub(/[ \t]/,"",$7); print $7}')"
