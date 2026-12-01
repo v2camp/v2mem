@@ -70,6 +70,14 @@ grep -q 'R12_RUNS}（ok ' "$SCRIPT" \
   || fail "脚本 R12 detail 未展示库内 run 计数"
 grep -q '确认是否是有意关闭' "$SCRIPT" \
   && fail "脚本 R12 detail 仍把审计侧 0 直接归因为「总闸有意关闭」（noop 误诊）"
+# ④c R12 verdict detail（2026-12-01）：verdict 只作诊断，但旧截取 .[0:48] 在数字中间
+# 切断（「…ok 0 / 失败 」后没有了结论），读起来像 verdict 写了一半。放宽到 160 并在
+# 真截断时补…；同步断言防回退。
+grep -q 'verdict.*if (length > 160) then .\[0:160\] + "…"' "$SCRIPT" \
+  || fail "脚本 R12 verdict 未按 160 字符截断并明示省略（可能退回半截句 .[0:48]）"
+if grep -q 'verdict' "$SCRIPT" && grep -q '\.\\[0:48\\]' "$SCRIPT"; then
+  fail "脚本 R12 verdict 仍用旧的 48 字符截断（会在数字中间切断）"
+fi
 
 # ⑤ R13 注入体量：文档两档字面量与脚本分级必须同步，无样本分支不许被删。
 # 这条判据守的是「查到了但送不进去」——R2 命中率看不出宿主把 stdout 换成占位。

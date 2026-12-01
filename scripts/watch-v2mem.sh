@@ -286,7 +286,10 @@ case "$SINCE" in
 esac
 ACT_JSON=$( "$MEM_BIN" eval activity --since "$SINCE" --json 2>/dev/null )
 if printf '%s' "$ACT_JSON" | jq -e 'type == "object"' >/dev/null 2>&1; then
-  ACT_VERDICT=$(printf '%s' "$ACT_JSON" | jq -r '(.verdict // "") | gsub("[\"|]"; "/") | .[0:48]' 2>/dev/null)
+  # verdict 只作 R12 detail 诊断，不参与判级。截断到 48 字符会在数字中间切断
+  # （实测「…ok 0 / 失败 」后没了结论），读起来像 verdict 本身写到一半。
+  # 放宽到 160 覆盖现有 verdict 全文；确需截断时按…明示，不留下半截句子。
+  ACT_VERDICT=$(printf '%s' "$ACT_JSON" | jq -r '(.verdict // "") | gsub("[\"|]"; "/") | if (length > 160) then .[0:160] + "…" else . end' 2>/dev/null)
 fi
 ACT_VERDICT=${ACT_VERDICT:-}
 
