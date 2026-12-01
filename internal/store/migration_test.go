@@ -403,17 +403,22 @@ func TestMigrationRemovesDistillRunsLegacyUniqueKey(t *testing.T) {
 	if n := migrationCount(t, st, "distill_runs"); n != 3 {
 		t.Fatalf("迁移后运行账行数 = %d，want 3", n)
 	}
-	var window string
-	if err := st.db.QueryRow(`SELECT window_key FROM distill_runs WHERE id='v3-run-0'`).Scan(&window); err != nil {
-		t.Fatalf("读迁移后窗口键: %v", err)
+	var windowCols int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('distill_runs') WHERE name='window_key'`).Scan(&windowCols); err != nil {
+		t.Fatalf("读迁移后列: %v", err)
 	}
-	if window != "w-keep" {
-		t.Fatalf("迁移丢窗口键: %q", window)
+	if windowCols != 0 {
+		t.Fatal("迁移后 window_key 列应删除")
 	}
-	for _, idx := range []string{"ux_distill_window", "ix_distill_bundle"} {
-		if migrationIndexSQL(t, st, idx) == "" {
-			t.Errorf("迁移后缺索引 %s", idx)
-		}
+	if migrationIndexSQL(t, st, "ix_distill_bundle") == "" {
+		t.Error("迁移后缺索引 ix_distill_bundle")
+	}
+	var oldIdx int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ux_distill_window'`).Scan(&oldIdx); err != nil {
+		t.Fatal(err)
+	}
+	if oldIdx != 0 {
+		t.Error("迁移后不应保留 ux_distill_window")
 	}
 	var version string
 	if err := st.db.QueryRow(`SELECT v FROM db_meta WHERE k='schema_version'`).Scan(&version); err != nil {
@@ -512,10 +517,9 @@ func migrationCountRaw(t *testing.T, db *sql.DB, table string) int {
 
 func TestMigrationDistillRunCountersDefaultZero(t *testing.T) {
 	st := newTestStore(t)
-	if err := st.SaveDistillRun(DistillRun{
-		SessionID: "s", Provider: "none", Status: "empty", WindowKey: "w",
-	}); err != nil {
-		t.Fatalf("SaveDistillRun: %v", err)
+	if _, err := st.db.Exec(`INSERT INTO distill_runs(id, session_id, provider, status, started_at, finished_at)
+		VALUES('run-counters', 's', 'none', 'empty', 1, 1)`); err != nil {
+		t.Fatalf("插入运行账: %v", err)
 	}
 	var generated, valid, invalid, duplicate, attempt int
 	if err := st.db.QueryRow(`SELECT generated_count, valid_count, invalid_count, duplicate_count, attempt

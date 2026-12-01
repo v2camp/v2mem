@@ -243,27 +243,19 @@ func TestUnreferencedArchivesIgnoresBundleItemEvidence(t *testing.T) {
 	}
 }
 
-// 候选行被 GC 删除时，edges.dst 指向它的行必须同事务清掉：edges.dst 没有外键
-// （relaxEdgeDstFK 拆掉了 dst→memories），删了候选就留下指向空处的孤边。
-// dst 指向非候选（如观测）的边不在回收范围，不许误伤。
-func TestGCCandidatesLeavesNoOrphanEdges(t *testing.T) {
+// 候选行被 GC 删除时，候选证据引用必须同事务清掉；记忆行不受影响。
+func TestGCCandidatesLeavesNoOrphanEvidence(t *testing.T) {
 	s := newTestStore(t)
 	cand, err := s.InsertCandidate(CandidateInput{
-		SessionID: "s", Kind: "decision", Content: "决定：GC 要清 edges 对端", Source: "distill",
+		SessionID: "s", Kind: "decision", Content: "决定：GC 要清候选证据", Source: "distill",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ev := captureEvidence(t, s, "uid-gc-cand", "s", "p", "候选证据")
+	attachCandidateEvidence(t, s, cand.Candidate.ID, ev.ID, ev.EventUID, ev.ArchiveHash, "direct")
 	acc, err := s.AcceptCandidate(cand.Candidate.ID)
 	if err != nil {
-		t.Fatal(err)
-	}
-	obs, err := s.AppendObservation(ObsInput{SessionID: "s", Event: "stop", Summary: "旁证"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`,
-		acc.MemoryID, obs.ID); err != nil {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-100 * 24 * time.Hour).Unix()
@@ -275,18 +267,18 @@ func TestGCCandidatesLeavesNoOrphanEdges(t *testing.T) {
 		t.Fatalf("GCCandidates: %v", err)
 	}
 	var orphan int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE dst=?`, cand.Candidate.ID).Scan(&orphan); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id=?`, cand.Candidate.ID).Scan(&orphan); err != nil {
 		t.Fatal(err)
 	}
 	if orphan != 0 {
-		t.Fatalf("dst 指向被删候选的边应一并删除，剩 %d 条孤边", orphan)
+		t.Fatalf("指向被删候选的证据引用应一并删除，剩 %d 条", orphan)
 	}
-	var obsEdges int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE dst=?`, obs.ID).Scan(&obsEdges); err != nil {
+	var memLeft int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memories WHERE id=?`, acc.MemoryID).Scan(&memLeft); err != nil {
 		t.Fatal(err)
 	}
-	if obsEdges != 1 {
-		t.Fatalf("dst 指向观测的边不该被清，got %d", obsEdges)
+	if memLeft != 1 {
+		t.Fatalf("删候选不得删记忆，got %d", memLeft)
 	}
 }
 

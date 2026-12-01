@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -95,14 +94,6 @@ func TestCandidateNotSearchableUntilAccept(t *testing.T) {
 	// 记忆沿用候选 id：派生关系由 id 同值表达，不再写 src==dst 的自环边。
 	if acc.MemoryID != res.Candidate.ID {
 		t.Fatalf("记忆应继承候选 id，got memory=%s candidate=%s", acc.MemoryID, res.Candidate.ID)
-	}
-	var selfLoops int
-	if err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM edges WHERE src=dst AND rel='derived_from'`).Scan(&selfLoops); err != nil {
-		t.Fatal(err)
-	}
-	if selfLoops != 0 {
-		t.Fatalf("id 继承后不得写自环边，got %d", selfLoops)
 	}
 	hits, err = s.Search(SearchQuery{Query: "用户目录", Limit: 5})
 	if err != nil || len(hits) != 1 {
@@ -222,65 +213,55 @@ func TestGCCandidatesDeletesOldExpired(t *testing.T) {
 
 // 清边失败必须整轮回滚：半删（边没了候选还在）比不删更糟——
 // 读者会以为证据链断了，而实际只是 GC 撞上了写故障。
-func TestGCCandidatesRollsBackWhenEdgeCleanupFails(t *testing.T) {
+func TestGCCandidatesRollsBackWhenEvidenceCleanupFails(t *testing.T) {
 	s := newTestStore(t)
 	accepted, err := s.InsertCandidate(CandidateInput{
-		SessionID: "s", Kind: "decision", Content: "决定：清边失败要回滚", Source: "distill",
+		SessionID: "s", Kind: "decision", Content: "决定：清证据引用失败要回滚", Source: "distill",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AcceptCandidate(accepted.Candidate.ID); err != nil {
-		t.Fatal(err)
-	}
-	// 采纳沿用候选 id，不再写自环边；这里手工补一条旧模型留下的跨 id 派生边，
-	// GC 清边失败仍必须整轮回滚。
-	otherMem := mustAdd(t, s, "旧模型留下的派生记忆")
-	if _, err := s.db.Exec(`INSERT INTO edges(src,dst,rel) VALUES(?,?, 'derived_from')`,
-		otherMem, accepted.Candidate.ID); err != nil {
-		t.Fatal(err)
-	}
+	ev := captureEvidence(t, s, "uid-gc-edge", "s", "p", "候选证据")
+	attachCandidateEvidence(t, s, accepted.Candidate.ID, ev.ID, ev.EventUID, ev.ArchiveHash, "direct")
 	old := time.Now().Add(-100 * 24 * time.Hour).Unix()
-	if _, err := s.db.Exec(`UPDATE candidates SET decided_at=? WHERE id=?`, old, accepted.Candidate.ID); err != nil {
+	if _, err := s.db.Exec(`UPDATE candidates SET status='accepted', memory_id=id, decided_at=? WHERE id=?`,
+		old, accepted.Candidate.ID); err != nil {
 		t.Fatal(err)
 	}
-	undo, err := testkit.FailWrites(s.db, "edges")
+	undo, err := testkit.FailWrites(s.db, "candidate_evidence")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer undo()
 	if _, err := s.GCCandidates(14*24*time.Hour, 90*24*time.Hour); err == nil {
-		t.Fatal("清边写失败应报错")
+		t.Fatal("清候选证据失败应报错")
 	}
-	var candLeft, edgeLeft int
+	var candLeft, evLeft int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM candidates WHERE id=?`, accepted.Candidate.ID).Scan(&candLeft); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE dst=?`, accepted.Candidate.ID).Scan(&edgeLeft); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id=?`, accepted.Candidate.ID).Scan(&evLeft); err != nil {
 		t.Fatal(err)
 	}
-	if candLeft != 1 || edgeLeft != 1 {
-		t.Fatalf("失败必须整轮回滚：候选剩 %d、边剩 %d（期望 1/1）", candLeft, edgeLeft)
+	if candLeft != 1 || evLeft != 1 {
+		t.Fatalf("失败必须整轮回滚：候选剩 %d、证据引用剩 %d（期望 1/1）", candLeft, evLeft)
 	}
 }
 
-// 删候选行失败同样整轮回滚：过期行清理路径先删掉的边不许留下。
+// 删候选行失败同样整轮回滚：过期行清理路径先删掉的证据引用不许留下。
 func TestGCCandidatesRollsBackWhenCandidateDeleteFails(t *testing.T) {
 	s := newTestStore(t)
-	memID := mustAdd(t, s, "派生记忆")
 	res, err := s.InsertCandidate(CandidateInput{
 		SessionID: "s", Kind: "task", Content: "过期行清理撞写故障", Source: "distill",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ev := captureEvidence(t, s, "uid-gc-del", "s", "p", "候选证据")
+	attachCandidateEvidence(t, s, res.Candidate.ID, ev.ID, ev.EventUID, ev.ArchiveHash, "direct")
 	old := time.Now().Add(-100 * 24 * time.Hour).Unix()
 	if _, err := s.db.Exec(`UPDATE candidates SET status='expired', decided_at=? WHERE id=?`,
 		old, res.Candidate.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`,
-		memID, res.Candidate.ID); err != nil {
 		t.Fatal(err)
 	}
 	undo, err := testkit.FailWrites(s.db, "candidates")
@@ -291,15 +272,15 @@ func TestGCCandidatesRollsBackWhenCandidateDeleteFails(t *testing.T) {
 	if _, err := s.GCCandidates(14*24*time.Hour, 90*24*time.Hour); err == nil {
 		t.Fatal("删候选行写失败应报错")
 	}
-	var candLeft, edgeLeft int
+	var candLeft, evLeft int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM candidates WHERE id=?`, res.Candidate.ID).Scan(&candLeft); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE dst=?`, res.Candidate.ID).Scan(&edgeLeft); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id=?`, res.Candidate.ID).Scan(&evLeft); err != nil {
 		t.Fatal(err)
 	}
-	if candLeft != 1 || edgeLeft != 1 {
-		t.Fatalf("失败必须整轮回滚：候选剩 %d、边剩 %d（期望 1/1）", candLeft, edgeLeft)
+	if candLeft != 1 || evLeft != 1 {
+		t.Fatalf("失败必须整轮回滚：候选剩 %d、证据引用剩 %d（期望 1/1）", candLeft, evLeft)
 	}
 }
 
@@ -323,119 +304,6 @@ func TestGCCandidatesSurfacesWriteFailure(t *testing.T) {
 	defer undo()
 	if _, err := s.GCCandidates(14*24*time.Hour, 90*24*time.Hour); err == nil {
 		t.Fatal("写失败应冒泡")
-	}
-}
-
-func TestDistillWindowSemantics(t *testing.T) {
-	s := newTestStore(t)
-	if _, err := s.AppendObservation(ObsInput{SessionID: "s1", Event: "stop", Summary: "决策：甲"}); err != nil {
-		t.Fatal(err)
-	}
-	// 蒸馏游标（distill_runs 的 window_key）是审计 GC 与 R12 判据仍依赖的事实：
-	// 同窗口幂等（ErrAlreadyDistilled），失败行不占窗口。
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s1", Provider: "none", Status: "ok", CandCount: 1, WindowKey: "w1",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done, err := s.DistillWindowDone("s1", "w1")
-	if err != nil || !done {
-		t.Fatal(done, err)
-	}
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s1", Provider: "none", Status: "ok", WindowKey: "w1",
-	}); err != ErrAlreadyDistilled {
-		t.Fatalf("重复窗口应冲突，got %v", err)
-	}
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s1", Provider: "none", Status: "fail",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var key string
-	if err := s.db.QueryRow(`SELECT window_key FROM distill_runs WHERE status='fail'`).Scan(&key); err != nil {
-		t.Fatal(err)
-	}
-	if key != "" {
-		t.Fatalf("失败行的 window_key 应为空，got %q", key)
-	}
-}
-
-func TestOldEdgesDstFKIsRelaxed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`DROP TABLE edges`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`CREATE TABLE edges (
-		src TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-		dst TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-		rel TEXT NOT NULL,
-		valid_from INTEGER,
-		valid_to INTEGER,
-		PRIMARY KEY (src, dst, rel)
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-
-	s, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	rows, err := s.db.Query(`PRAGMA foreign_key_list(edges)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, seq int
-		var table, from, to, onUpdate, onDelete, match string
-		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDelete, &match); err != nil {
-			t.Fatal(err)
-		}
-		if from == "dst" {
-			t.Fatal("旧库的 dst 外键应被拆掉")
-		}
-	}
-	res, err := s.InsertCandidate(CandidateInput{
-		SessionID: "s", Kind: "decision", Content: "决定：旧库也能采纳", Source: "distill",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.AcceptCandidate(res.Candidate.ID); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFailDistillDoesNotClaimWindow(t *testing.T) {
-	s := newTestStore(t)
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s", Provider: "openai", Status: "fail", Error: "timeout", WindowKey: "should-clear",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done, err := s.DistillWindowDone("s", "should-clear")
-	if err != nil || done {
-		t.Fatalf("失败不应占窗口，done=%v err=%v", done, err)
-	}
-	var key string
-	if err := s.db.QueryRow(`SELECT window_key FROM distill_runs`).Scan(&key); err != nil {
-		t.Fatal(err)
-	}
-	if key != "" {
-		t.Fatalf("失败行的 window_key 应为空，got %q", key)
 	}
 }
 
@@ -501,19 +369,6 @@ func TestCandidateResolveAndAcceptEdges(t *testing.T) {
 	if err != nil || rej.Status != "rejected" {
 		t.Fatalf("重复拒绝应幂等，got %+v %v", rej, err)
 	}
-	done, err := s.DistillWindowDone("", "x")
-	if err != nil || done {
-		t.Fatal(done, err)
-	}
-	if err := s.SaveDistillRun(DistillRun{SessionID: "s", Provider: "none", Status: "ok", WindowKey: "w-a"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s", Provider: "none", Status: "ok", WindowKey: "w-b",
-		StartedAt: time.Now().Unix(), FinishedAt: time.Now().Unix(),
-	}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestSearchUnaffectedByCandidateVolume(t *testing.T) {
@@ -560,15 +415,12 @@ func TestAcceptRollsBackOnMidFailureAndIsRepairable(t *testing.T) {
 	if _, err := s.AcceptCandidate(res.Candidate.ID); err == nil {
 		t.Fatal("写签名失败时采纳必须报错")
 	}
-	var memories, edges int
+	var memories int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&memories); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&edges); err != nil {
-		t.Fatal(err)
-	}
-	if memories != 0 || edges != 0 {
-		t.Fatalf("失败必须整笔回滚，memories=%d edges=%d", memories, edges)
+	if memories != 0 {
+		t.Fatalf("失败必须整笔回滚，memories=%d", memories)
 	}
 	c, err := s.candidateByID(res.Candidate.ID)
 	if err != nil {
@@ -594,23 +446,6 @@ func TestAcceptRollsBackOnMidFailureAndIsRepairable(t *testing.T) {
 	if memories != 1 || acc.MemoryID != res.Candidate.ID {
 		t.Fatalf("应恰好 1 条记忆且 id 继承候选，memories=%d memory=%s candidate=%s",
 			memories, acc.MemoryID, res.Candidate.ID)
-	}
-	var selfLoops int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE src=dst`).Scan(&selfLoops); err != nil {
-		t.Fatal(err)
-	}
-	if selfLoops != 0 {
-		t.Fatalf("不得写自环边，got %d", selfLoops)
-	}
-	// 悬空边：每条 derived_from 的 src 都必须能在 memories 里找到。
-	var dangling int
-	if err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM edges e LEFT JOIN memories m ON m.id = e.src
-		  WHERE e.rel='derived_from' AND m.id IS NULL`).Scan(&dangling); err != nil {
-		t.Fatal(err)
-	}
-	if dangling != 0 {
-		t.Fatalf("不得有悬空边，got %d", dangling)
 	}
 }
 
@@ -640,15 +475,12 @@ func TestAcceptReplayIsIdempotentWithoutSelfLoop(t *testing.T) {
 	if first.MemoryID != res.Candidate.ID {
 		t.Fatalf("记忆 id 应等于候选 id，got %s want %s", first.MemoryID, res.Candidate.ID)
 	}
-	var memories, selfLoops int
+	var memories int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memories`).Scan(&memories); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE src=dst`).Scan(&selfLoops); err != nil {
-		t.Fatal(err)
-	}
-	if memories != 1 || selfLoops != 0 {
-		t.Fatalf("重放不得新建记忆或写自环边，memories=%d selfLoops=%d", memories, selfLoops)
+	if memories != 1 {
+		t.Fatalf("重放不得新建记忆，memories=%d", memories)
 	}
 }
 
@@ -701,28 +533,5 @@ func TestInsertCandidateAfterRejectIsNew(t *testing.T) {
 	}
 	if !again.Created || again.Candidate.ID == first.Candidate.ID {
 		t.Fatalf("拒绝后应允许重新插入，got %+v", again)
-	}
-}
-
-// empty 结果也要占住窗口：否则空会话每次启动都被重新蒸馏。
-func TestEmptyRunClaimsWindow(t *testing.T) {
-	s := newTestStore(t)
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s", Provider: "none", Status: "empty", WindowKey: "w-empty",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done, err := s.DistillWindowDone("s", "w-empty")
-	if err != nil || !done {
-		t.Fatalf("empty 应占窗口，done=%v err=%v", done, err)
-	}
-	if err := s.SaveDistillRun(DistillRun{
-		SessionID: "s", Provider: "none", Status: "fail", WindowKey: "w-fail",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done, err = s.DistillWindowDone("s", "w-fail")
-	if err != nil || done {
-		t.Fatalf("fail 不应占窗口，done=%v err=%v", done, err)
 	}
 }

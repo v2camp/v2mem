@@ -42,14 +42,9 @@ func insertRejectedWithEvidence(t *testing.T, s *Store, id string, at int64) {
 		id, "ev-"+id, at); err != nil {
 		t.Fatalf("insert candidate_evidence %s: %v", id, err)
 	}
-	memID := mustAdd(t, s, "孤边源记忆 "+id)
-	if _, err := s.db.Exec(`INSERT INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`,
-		memID, id); err != nil {
-		t.Fatalf("insert edge %s: %v", id, err)
-	}
 }
 
-// P1：rejected 6 天不删（理由码 + 证据引用保留）/ 8 天删且同事务清边；
+// P1：rejected 6 天不删（理由码 + 证据引用保留）/ 8 天删且同事务清证据引用；
 // quarantined / withdrawn 在周期样本写成功后由 GCTransientCandidates 回收。
 func TestP1RejectedRetentionAndManualTerminals(t *testing.T) {
 	s := newTestStore(t)
@@ -86,12 +81,9 @@ func TestP1RejectedRetentionAndManualTerminals(t *testing.T) {
 		t.Errorf("P1: 6 天的证据引用应保留，got %d", n)
 	}
 
-	// 8 天：候选行、孤边、证据引用同事务清干净。
+	// 8 天：候选行与证据引用同事务清干净。
 	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id='r8'`); n != 0 {
 		t.Errorf("P1: rejected 8 天应删除，got %d", n)
-	}
-	if n := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst='r8'`); n != 0 {
-		t.Errorf("P1: 8 天的孤边应同事务清掉，got %d", n)
 	}
 	if n := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='r8'`); n != 0 {
 		t.Errorf("P1: 8 天的证据引用应同事务清掉，got %d", n)
@@ -267,8 +259,8 @@ func TestP3DecisionGCKeepsLiveCandidateVerdicts(t *testing.T) {
 }
 
 // GCTransientCandidates：超过 cutoff 的 quarantined/withdrawn 才删，7 天内保留；
-// 没有 decided_at 的历史行按 created_at 判定；删除时同事务清 edges 与候选证据引用。
-func TestGCTransientCandidatesBoundaryAndEdgeCleanup(t *testing.T) {
+// 没有 decided_at 的历史行按 created_at 判定；删除时同事务清候选证据引用。
+func TestGCTransientCandidatesBoundaryAndEvidenceCleanup(t *testing.T) {
 	s := newTestStore(t)
 	now := time.Now()
 	old := now.Add(-8 * day).Unix()
@@ -288,11 +280,7 @@ func TestGCTransientCandidatesBoundaryAndEdgeCleanup(t *testing.T) {
 	insert("q-fresh", "quarantined", fresh, fresh)
 	insert("w-fresh", "withdrawn", fresh, nil)
 
-	memID := mustAdd(t, s, "孤边源记忆")
 	for _, id := range []string{"q-old", "w-old", "q-fresh", "w-fresh"} {
-		if _, err := s.db.Exec(`INSERT INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`, memID, id); err != nil {
-			t.Fatalf("insert edge %s: %v", id, err)
-		}
 		if _, err := s.db.Exec(`INSERT INTO candidate_evidence(candidate_id, evidence_id, created_at)
 			VALUES (?, ?, ?)`, id, "ev-"+id, old); err != nil {
 			t.Fatalf("insert evidence %s: %v", id, err)
@@ -310,9 +298,6 @@ func TestGCTransientCandidatesBoundaryAndEdgeCleanup(t *testing.T) {
 		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, id); got != 0 {
 			t.Errorf("%s 超期应删除，got %d", id, got)
 		}
-		if got := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst=?`, id); got != 0 {
-			t.Errorf("%s 的孤边应清掉，got %d", id, got)
-		}
 		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id=?`, id); got != 0 {
 			t.Errorf("%s 的候选证据引用应清掉，got %d", id, got)
 		}
@@ -320,9 +305,6 @@ func TestGCTransientCandidatesBoundaryAndEdgeCleanup(t *testing.T) {
 	for _, id := range []string{"q-fresh", "w-fresh"} {
 		if got := countQuery(t, s, `SELECT COUNT(*) FROM candidates WHERE id=?`, id); got != 1 {
 			t.Errorf("%s 7 天内应保留，got %d", id, got)
-		}
-		if got := countQuery(t, s, `SELECT COUNT(*) FROM edges WHERE dst=?`, id); got != 1 {
-			t.Errorf("%s 7 天内其边应保留，got %d", id, got)
 		}
 	}
 }

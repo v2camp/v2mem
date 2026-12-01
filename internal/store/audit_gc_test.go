@@ -24,10 +24,10 @@ func addDistillRun(t *testing.T, s *Store, id, session, status string, startedAt
 	t.Helper()
 	if _, err := s.db.Exec(`INSERT INTO distill_runs(
 		id, session_id, provider, status, error, cand_count, started_at, finished_at,
-		window_key, bundle_id, executor, model, model_version, prompt_version,
+		bundle_id, executor, model, model_version, prompt_version,
 		schema_version, generated_count, valid_count, invalid_count, duplicate_count,
 		attempt, source_fingerprint)
-		VALUES(?, ?, 'test', ?, '', 0, ?, ?, '', ?, '', '', '', '', 0, 0, 0, 0, 0, 0, '')`,
+		VALUES(?, ?, 'test', ?, '', 0, ?, ?, ?, '', '', '', '', 0, 0, 0, 0, 0, 0, '')`,
 		id, session, status, startedAt, startedAt, bundleID); err != nil {
 		t.Fatalf("插入 distill_run %s 失败: %v", id, err)
 	}

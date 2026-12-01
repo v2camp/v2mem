@@ -1,12 +1,7 @@
 package store
 
-// schema v4：distill_runs 去掉旧窗口时代的表级 UNIQUE(session_id, started_at)。
-//
-// 背景（U5 真实走查发现，生产库可复现）：该约束保护的是「按会话窗口推进蒸馏水位」
-// 的旧语义，已随单轨切换消亡；真正还生效的窗口守卫是部分索引
-// ux_distill_window(session_id, window_key) WHERE window_key <> ''。
-// proposal runner 的 maintain --catch-up 会在同一秒连续处理多个同源窗口，
-// 第 4 条运行账撞满 3 次 started_at 退避后直接报错退出。
+// schema v4：distill_runs 去掉旧窗口时代的表级 UNIQUE(session_id, started_at)
+// 与 window_key 列。消费水位已由 evidence_sources.cursor_seq 独占，窗口键不再参与幂等。
 //
 // 迁移形态：SQLite 不支持 DROP CONSTRAINT，只能重建表。必须在
 // ensureEvidenceSchema 之后执行——旧库的 distill_runs 缺 bundle_id 等后加列，
@@ -21,7 +16,7 @@ import (
 // distillRunsV4Columns 是重建表与 INSERT SELECT 共用的列序（与 schema.sql 一致）。
 var distillRunsV4Columns = []string{
 	"id", "session_id", "provider", "status", "error", "cand_count",
-	"started_at", "finished_at", "window_key", "bundle_id", "executor",
+	"started_at", "finished_at", "bundle_id", "executor",
 	"model", "model_version", "prompt_version", "schema_version",
 	"generated_count", "valid_count", "invalid_count", "duplicate_count",
 	"attempt", "source_fingerprint",
@@ -36,7 +31,6 @@ const distillRunsV4DDL = `CREATE TABLE distill_runs_v4 (
   cand_count    INTEGER NOT NULL DEFAULT 0,
   started_at    INTEGER NOT NULL,
   finished_at   INTEGER NOT NULL,
-  window_key    TEXT NOT NULL DEFAULT '',
   bundle_id     TEXT NOT NULL DEFAULT '',
   executor      TEXT NOT NULL DEFAULT '',
   model         TEXT NOT NULL DEFAULT '',
@@ -63,15 +57,12 @@ func ensureDistillRunsSchema(db *sql.DB) error {
 	}
 
 	cols := strings.Join(distillRunsV4Columns, ", ")
-	// DROP TABLE 会带走旧表上的索引；这里按 v4 的已知索引集重建
-	// （ux_distill_window 是窗口幂等守卫，ix_distill_bundle 是 GC 反查热点）。
+	// DROP TABLE 会带走旧表上的索引；这里只重建 GC 反查热点。
 	stmts := []string{
 		distillRunsV4DDL,
 		`INSERT INTO distill_runs_v4 (` + cols + `) SELECT ` + cols + ` FROM distill_runs`,
 		`DROP TABLE distill_runs`,
 		`ALTER TABLE distill_runs_v4 RENAME TO distill_runs`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS ux_distill_window
-			ON distill_runs(session_id, window_key) WHERE window_key <> ''`,
 		`CREATE INDEX IF NOT EXISTS ix_distill_bundle ON distill_runs(bundle_id)`,
 	}
 

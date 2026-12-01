@@ -190,10 +190,10 @@ func TestCaptureEvidenceObservesDistillWatermark(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		mustCaptureEvidence(t, s, evidenceInput("uid-wm-"+itoa(i), 0))
 	}
-	// 旧蒸馏窗口水位不能影响证据游标：插入一条“已完成”的蒸馏记录后照常出窗。
+	// 蒸馏运行账不能影响证据游标：插入一条“已完成”的记录后照常出窗。
 	if _, err := s.db.Exec(`INSERT INTO distill_runs(
-		id, session_id, provider, status, cand_count, started_at, finished_at, window_key
-	) VALUES ('run-1','sess-1','local','ok',0,1,9999999999,'完成到未来')`); err != nil {
+		id, session_id, provider, status, cand_count, started_at, finished_at
+	) VALUES ('run-1','sess-1','local','ok',0,1,9999999999)`); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.NextEvidenceBundle(10, 1<<20)
