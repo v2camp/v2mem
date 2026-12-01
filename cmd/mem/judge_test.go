@@ -357,11 +357,11 @@ func TestCmdJudgeNoPendingSkipsModel(t *testing.T) {
 	}
 }
 
-// S12 退役 --stats（§12.1）：统计面并入 mem review stats，这里只验引导文案。
-func TestCmdJudgeStatsRetired(t *testing.T) {
+// S12 退役 --stats（§12.1）：flag 也要一并删除，不能只留一句引导。
+func TestCmdJudgeStatsFlagRemoved(t *testing.T) {
 	err := cmdJudge([]string{"--db", testDB(t), "--config", filepath.Join(t.TempDir(), "absent.json"), "--stats", "--json"})
-	if err == nil || !strings.Contains(err.Error(), "mem review stats") {
-		t.Fatalf("--stats 应退役并指向 mem review stats，got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Fatalf("--stats 应作为未定义 flag 报错，got %v", err)
 	}
 }
 

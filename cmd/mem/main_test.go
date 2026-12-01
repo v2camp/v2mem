@@ -33,23 +33,18 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	return buf.String(), runErr
 }
 
-// 命令面收编：migrate / batch / candidates 已下线，调用必须是用法错误（退出码 2）
-// 且提示承接入口，而不是落到业务错误或静默成功。
-func TestRemovedSubcommandsExitTwoWithReplacement(t *testing.T) {
-	cases := map[string]string{
-		"migrate":    "已下线",
-		"batch":      "mem review rollback",
-		"candidates": "mem review ls",
-	}
-	for name, want := range cases {
+// 命令面收编：迁移/批量/候选查看已彻底删除，不留「已下线」壳。
+// 调用它们与其它未知子命令同级：退出码 2，提示未知命令。
+func TestRemovedSubcommandsAreUnknown(t *testing.T) {
+	for _, name := range []string{"migrate", "batch", "candidates"} {
 		t.Run(name, func(t *testing.T) {
 			var code int
 			out := captureStderr(t, func() { code = run([]string{name}) })
 			if code != 2 {
 				t.Fatalf("%s 应退出码 2，got %d\n%s", name, code, out)
 			}
-			if !strings.Contains(out, want) {
-				t.Errorf("%s 的提示应包含替代入口 %q，got:\n%s", name, want, out)
+			if !strings.Contains(out, "未知子命令") {
+				t.Errorf("%s 应按未知子命令处理，got:\n%s", name, out)
 			}
 		})
 	}

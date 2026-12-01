@@ -83,8 +83,6 @@ func cmdJudge(args []string) error {
 	// 手动 judge 仍默认影子：只有显式开这两个开关才改状态。
 	applyReject := fs.Bool("apply-reject", false, "把 reject 判定落库（冲突类仍跳过）")
 	applyAccept := fs.Bool("apply-accept", false, "把 accept 判定交给提交矩阵落库（Defer/Conflict 只记裁决）")
-	// S12 退役（§12.1）：--stats 保留注册只为给出一句话引导，统计面已并入 review stats。
-	stats := fs.Bool("stats", false, "（已退役）标定统计请用 mem review stats")
 	auditFile := fs.String("audit-file", "", "审计日志路径（默认 ~/.v2mem/audit.jsonl；- 关闭）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -95,12 +93,6 @@ func cmdJudge(args []string) error {
 		return err
 	}
 	defer st.Close()
-
-	if *stats {
-		// 影子期一致率的维护入口退役：标定统计是 review stats 的职责（§12.1），
-		// 这里只指路，不再打印旧表——留着旧入口只会让人在两处看到不同的数。
-		return errors.New("mem judge --stats 已退役：标定统计与阈值提示并入 `mem review stats`；影子判定的 accept/reject/unsure 计数随 `mem judge` 批次输出")
-	}
 
 	// 只取 judge_verdict='' 的：影子不改 status，若按「最旧的 pending」取，
 	// 每轮都会把同一批重新发给付费端点，积压永远轮不到后面。

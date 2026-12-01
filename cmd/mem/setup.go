@@ -28,7 +28,7 @@ const (
 )
 
 // setupNotice 是写盘成功后必须打印的告知（不是提问）。
-// 不再指路已退役的 `mem judge --stats`：它在 judge.go 里只剩一句报错。
+// 不再指路已删除的 `mem judge --stats`：flag 已不存在，统计只看 mem review stats。
 func setupNotice(name, tag string) string {
 	return fmt.Sprintf(`已将判定器与蒸馏的模型来源设为 %s（%s）。
 judge 的候选正文与蒸馏的观测摘要会发往该 CLI 所连的远端模型；本机不另存副本。
