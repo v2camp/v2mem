@@ -51,10 +51,10 @@
 |:---|:---|:---|:---|
 | 观测 | hooks（失败则 spool） | `observations` | 默认否；`--layer observation` 或 `both` 可搜 |
 | 蒸馏 | `mem distill`（规则或可选本地模型） | `candidates`，`status=pending`，`source=distill` | 否 |
-| 采纳 | 模型自动裁决（accept 过提交矩阵）或人工 `mem review` | `memories`，`source=distill-accept`，记忆沿用候选 id；自动采纳标未审核并写 `provenance`（`model_tag` / `prompt_hash` / `actor`）；仅链接已有记忆时写 `edges.rel=derived_from`（dst 是候选 id） | 是 |
+| 采纳 | 模型自动裁决（accept 过提交矩阵）或人工 `mem review` | `memories`，`source=distill-accept`，记忆沿用候选 id；自动采纳标未审核并写 `provenance`（`model_tag` / `prompt_hash` / `actor`）；来源由 `candidates.memory_id` / `memory_evidence` 表达 | 是 |
 
 - `mem distill` / `mem reject` / `import-transcript` **禁止** `INSERT memories`。LLM 超时或 JSON 不合规：写 `distill_runs` 失败行，不写候选，默认退出码 0；`--strict` 才非零。
-- 同一会话的同一批观测只蒸馏一次（`distill_runs.window_key`）。Stop 每轮都触发时不会放大噪声。
+- 同一批证据只消费一次（`evidence_sources.cursor_seq`）。Stop 每轮都触发时不会放大噪声。
 - 无 `transcript_path` 的 Stop 不拉起 distill，观测仍保留。
 - **冷启动前移（一次性例外）**：`SessionEnd` 时若当前工程尚无已采纳记忆、且未打过 `coldstart:v1:<project>` 标记，拉起一次 detached 的 proposal 蒸馏，成功 `Start` 后写标记；失败不写标记，下一次 `SessionStart` 的 `distillPendingFailOpen` 兜底。
 - `SessionStart` 在 spool drain 之后机会性拉起一次短命 proposal 蒸馏（`distillPendingFailOpen`），失败不阻断注入。

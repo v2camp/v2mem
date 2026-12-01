@@ -9,14 +9,19 @@
 库升级后，旧二进制仍会照常打开新库、按旧假设读数据：**不报错，但读出来不对**。
 所以要把「这个库是哪个版本写的」写进库，并在「库比二进制新」时明确拒绝打开。
 
-## 为什么不用 `PRAGMA user_version`
+## 版本台账用 `db_meta`，迁移闸门用 `user_version`
 
-`user_version` 已被 `markLegacyOnce`（`internal/store/evidence_schema.go`）当作
-**一次性迁移门控**占用：`>=1` 就早退，跑完无条件写 `=1`。它表达的是「这段迁移跑过没有」，
-不是「这个库是什么版本」。两套语义挤一个整数位必然打架：门控会把版本戳覆盖回 1，
-版本戳也会让门控误判成已迁移而跳过真正的数据修补。所以用键值表 `db_meta(k, v)`：
-`schema_version` / `written_by` / `first_seen`，后续加 `last_open_by`、`migrated_at`
-都不用再动 DDL，也不必再抢一个 PRAGMA 整数位。
+两者分开，各回答一个问题：
+
+- `db_meta.schema_version` / `written_by` / `first_seen`：**台账**。回答「这个库最后被哪个
+  二进制、以哪个 schema 版本打开」，用于拒绝更新版本的库。
+- `PRAGMA user_version`：**迁移闸门**。回答「兼容迁移跑完没有」。`0/1` 是
+  `markLegacyOnce` 的旧门控，`CurrentSchemaVersion` 表示迁移已完成；只有落后者才跑
+  `migrateIfNeeded`。
+
+分开之后 `Open` 的热路径不再无条件执行十几条 `ensureColumn` / `DROP INDEX`：已是最新
+版本的库只做一次版本读取，迁移代码只服务旧库。`db_meta` 仍是键值表，后续加
+`last_open_by` / `migrated_at` 不用改 DDL。
 
 DDL 写在 Go 里（`EnsureWriterStamp`），**不写进 `schema.sql`**：`schema.sql` 只对新建库
 生效，存量库没有这张表，而存量库恰恰是最需要认版本的那批。用 `ensureColumn` 同款幂等 DDL 兜。
@@ -27,7 +32,7 @@ DDL 写在 Go 里（`EnsureWriterStamp`），**不写进 `schema.sql`**：`schem
 |:---|:---|
 | 不存在 | 写入 `=CurrentSchemaVersion`、`written_by`、`first_seen`；`Fresh=true` |
 | `== Current` | 只更新 `written_by`，保留 `first_seen`；`Fresh=false` |
-| `< Current` | 就地升到 `Current` 并更新 `written_by`。**不跑迁移**：表结构迁移仍由 `Open` 里的 `ensureColumn` / `ensureEvidenceSchema` 系列负责，本函数只维护台账 |
+| `< Current` | 先由 `migrateIfNeeded` 跑兼容迁移，成功后把 `user_version` 推到 `Current`，并更新 `written_by` |
 | `> Current` | 返回 `ErrDBSchemaNewer`，拒绝打开，不改写库 |
 
 建表、读、写在同一事务内完成：hook 会并发多次打开库，分多次自动提交会互相覆盖 `first_seen`。
@@ -40,10 +45,11 @@ DDL 写在 Go 里（`EnsureWriterStamp`），**不写进 `schema.sql`**：`schem
 
 ## 与 `markLegacyOnce` 的边界
 
-- `markLegacyOnce`：**门控**。回答「某段一次性数据修补跑过没有」，用 `user_version`，
-  只增不减，且只影响 legacy 行的标记。
+- `markLegacyOnce`：**旧门控**。回答「legacy 行标记跑过没有」，用 `user_version >= 1` 早退。
+- `migrateIfNeeded`：**迁移闸门**。`user_version < CurrentSchemaVersion` 才跑兼容迁移，
+  全部成功后才写版本号；失败则下次重试。
 - `EnsureWriterStamp`：**台账**。回答「这个库最后被哪个二进制、以哪个 schema 版本打开」，
-  每次打开都刷新 `written_by`。两者互不读写对方的状态。
+  每次打开都刷新 `written_by`。三者互不读写对方的状态。
 
 ## 什么时候必须 +1 `CurrentSchemaVersion`
 
@@ -84,17 +90,26 @@ DDL 写在 Go 里（`EnsureWriterStamp`），**不写进 `schema.sql`**：`schem
 会撞满 `SaveProposalRun` 的 3 次 `started_at` 退避后报错（U5 真实走查在生产库复现）。
 旧二进制读到迁移后的库不会错读行，但会继续按旧假设依赖该约束，故仍 +1。
 
-- **窗口幂等仍受保护**：部分索引 `ux_distill_window(session_id, window_key)
-  WHERE window_key <> ''` 不动，`DistillWindowDone` / `SaveDistillRun` 的
-  「同窗口只能蒸馏一次」语义不变。
-- **为什么不改成 Partial/触发器**：窗口行（`window_key <> ''`）已有部分唯一索引；
-  Proposal 运行账（`bundle_id` 非空、`window_key` 必为空）本来就该允许多条，
-  再给 `(session_id, started_at)` 加任何形式的唯一约束都会把「同秒追账」判成冲突。
+- **窗口幂等已移交**：v5 删除 `window_key`、`ux_distill_window`、
+  `DistillWindowDone` / `SaveDistillRun`；消费水位只由 `evidence_sources.cursor_seq` 负责。
+- **为什么不改成 Partial/触发器**：运行账本来就该允许多条，再给
+  `(session_id, started_at)` 加任何形式的唯一约束都会把「同秒追账」判成冲突。
 - **迁移形态**：SQLite 不支持 DROP CONSTRAINT，`ensureDistillRunsSchema` 在
   `ensureEvidenceSchema` 补完列之后重建表（建新表 → INSERT SELECT → DROP → RENAME），
   迁移前收集的显式索引 DDL 原样重建；二次 `Open` 检测不到旧唯一键即跳过。
 - **写入方不再篡改时间戳**：删除 `SaveProposalRun` 的 `started_at++` 退避，
   同 session 同秒多条运行账按调用方给的 `started_at` 原样落库。
+
+## 版本史：v4 → v5（删 edges / 旧窗口键 + 迁移闸门）
+
+`CurrentSchemaVersion` 从 4 升到 5。两处形状变化：
+
+- 删除 `edges` 表：没有读侧消费者，`candidates.memory_id` 与 `memory_evidence` 已表达来源。
+- 删除 `distill_runs.window_key` 与 `ux_distill_window`：消费水位只认
+  `evidence_sources.cursor_seq`，旧窗口键不再参与幂等。
+
+同时 `Open` 增加 `PRAGMA user_version` 闸门：旧库跑一次兼容迁移后写 5，之后每次打开
+只做一次版本读取。新库由 `schema.sql` 直接建最新形状，也走同一条闸门。
 
 ## `BinVersion()` 的口径
 

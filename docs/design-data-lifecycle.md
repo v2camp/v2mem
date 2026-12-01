@@ -45,10 +45,10 @@
 **单轨规则**：
 
 1. **Proposal 独占证据消费进度**。旧规则蒸馏改造成 executor 之一；
-   `distill_runs.finished_at` / `window_key` 退出消费游标职责（可留作运行账）。
-   schema v4 起 `distill_runs` 不再有 `UNIQUE(session_id, started_at)`：
-   同 session 同一秒多条运行账是 `maintain` 连续追账的合法形态；窗口幂等由
-   `ux_distill_window` 部分索引守护（见 [design-db-stamp.md](./design-db-stamp.md)）。
+   `distill_runs` 只作运行账；消费水位只认 `evidence_sources.cursor_seq`。
+   schema v5 起 `distill_runs` 不再有 `UNIQUE(session_id, started_at)` 与 `window_key`：
+   同 session 同一秒多条运行账是 `maintain` 连续追账的合法形态（见
+   [design-db-stamp.md](./design-db-stamp.md)）。
 2. **0 条有效提案也必须形成 noop 完成水位**。禁止「过滤后为空就不记进度」的空转。
 3. 发窗水位 = 已发放，Bundle 完成状态 = 已处理，两者语义分离但不再存在第二条旧规则消费链。
 4. 每源有界重试、退避、最大 attempt；超限进入**可回捞隔离区**。
@@ -330,7 +330,7 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 2. **唯一红线 `memory_evidence.archive_hash`**：记忆原文由快照段承载（`memsnap:<memory_id>`
    合成源，见 [`证据生命周期重构 v2`](./superpowers/specs/2026-11-27-evidence-lifecycle-redesign-design.md)）。
    观测、候选、Bundle、未发窗范围都**不再**保护归档：观测按 7 天 + 5 万条上限回收，
-   归档失去引用即成孤儿，随周期关闭的下一轮 `GCEvidence` 回收；`plans/` 回滚凭证与 `edges` 孤边仍按 §8.2 处理。
+   归档失去引用即成孤儿，随周期关闭的下一轮 `GCEvidence` 回收；`plans/` 回滚凭证仍按 §8.2 处理。
 3. **破坏性 GC 前备份**：`backup/` 统一保留代数/年龄，删除前确认新备份有效。
 
 ### 8.2 各类出口（P3）
@@ -345,7 +345,7 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 | 序号洞 / `seg-*.tmp` | 洞只读出口；半截 `.tmp` 24 小时回收 |
 | `evidence/transcripts/*.cursor` | 30 天 + 完全消费后删除；有未读余量/不可读时保留 |
 | 审计 / spawn 日志 | 5MiB 轮转；`.1–.3` 归档 7 天后回收 |
-| `edges` / 同步投影 / 开发工件 | 接入 provenance/export 或在各自生命周期内回收；`mem.jsonl` 是投影不是备份 |
+| 同步投影 / 开发工件 | 接入 provenance/export 或在各自生命周期内回收；`mem.jsonl` 是投影不是备份 |
 | Harness 安装配置 | 配置型，不设 7 天；`.bak` 限代数、安装幂等 |
 
 ---
@@ -364,7 +364,6 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 | 候选链 | `commit_decisions` | 无 GC、无查询出口 | §8.2 |
 | 候选链 | `plans/*.jsonl` | 无保留期 | 与回滚保留期一致 |
 | 记忆链 | `memories` / `tags` / `fts_mem` / `mem_sigs` | 派生闭环完好 | 无需独立产线；显式直写口径见 §6.4 |
-| 记忆链 | `edges` | dst 可指向 candidate，删除留孤边；弱消费 | 对端回收 + §8.2 出口 |
 | 记忆链 | `memory_evidence` | 随记忆闭环 | 归档 GC 必查 `archive_hash` |
 | 账本 | `distill_runs` | 旧水位不可靠 | 退出消费游标；完成 Bundle 不永久钉住 |
 | 账本 | `migration_marks` | 静态标记 | 有界、随实体生命周期 |
@@ -381,7 +380,7 @@ failed 不堆积；只有降级超上限才进 §3.1 触达面。人只剩「换
 **P0 — 防数据损失 + 权威同步**（没有这步，后面的自动化都在裸奔）：
 
 1. 生产级归档回读与校验入口（§8.1）；
-2. 引用保护收敛到 `memory_evidence.archive_hash`（`edges` 对端仍防孤边）；
+2. 引用保护收敛到 `memory_evidence.archive_hash`；
 3. 破坏性 GC 前备份；拆分 R15 的状态迁移与物理删除（归 maintain）；
 4. 巡检 / 维护分离：巡检正文零写子命令（S3 已删 `--no-gc`），写侧维护单独授权；
 5. 最老积压指标（§3 统一暴露）；

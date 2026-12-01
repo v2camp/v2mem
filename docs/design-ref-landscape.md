@@ -91,7 +91,7 @@ v2mem 现在的策略是「精确优先、空手才放宽」（`DESIGN.md §检�
 | 机制 | 来源 | 评估要点 |
 |:---|:---|:---|
 | Ebbinghaus retention 打分 | `agentmemory/functions/retention.ts:17-115` | `salience·exp(-λΔt) + σ·Σ(1/daysSinceAccess)`，λ=0.01/天。v2mem 现在只有 `max-idle` + `min-salience` 的**二元判据**，没有连续分。可作为 `salience` 的刷新公式，不必新增表 |
-| 图检索预算 | `hybrid-search.ts:244-280` | 500ms race + cancel。v2mem 已有 `edges` 表但未使用；若启用必须带预算，否则图扩展拖垮查询 |
+| 图检索预算 | `hybrid-search.ts:244-280` | 500ms race + cancel。v2mem 当前不建 `edges`；若将来启用必须带预算，否则图扩展拖垮查询 |
 | lesson 置信度衰减 | `lessons.ts:320-380` | 0.05/周，`<0.1 且未强化才软删`（不物理删）。对应 v2mem 的 `salience` 衰减 |
 | 多维切片评测 | `mem0 docs/core-concepts/memory-evaluation.mdx` | 按问题类型切片（概念 / 精确事实 / 实体中心 / 时间），比总分更能暴露短板。与 `design-eval.md` 的 recall/write 口径可合并 |
 

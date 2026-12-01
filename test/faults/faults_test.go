@@ -542,15 +542,8 @@ func seedCandidate(t *testing.T, db *sql.DB, id, status string, createdAt int64,
 	}
 }
 
-func seedEdgeSource(t *testing.T, e *faultEnv) string {
-	t.Helper()
-	e.mustRun("add", "--db", e.db, "--kind", "decision", "边源记忆：故障注入")
-	db := openDB(t, e.db)
-	return queryStr(t, db, `SELECT id FROM memories ORDER BY created_at LIMIT 1`)
-}
-
 // F1 部分写：gc --candidates 的「标过期 + 删陈旧行」是同一个事务。
-// 只让 DELETE 失败时，pending→expired 的 UPDATE 与 edge 清理都必须回滚，
+// 只让 DELETE 失败时，pending→expired 的 UPDATE 与候选证据清理都必须回滚，
 // 不能留下「已过期但没删」的半提交。命令如实非 0。
 func TestFaultGCCandidatesPartialWriteRollsBack(t *testing.T) {
 	e := newFaultEnv(t)
@@ -558,9 +551,9 @@ func TestFaultGCCandidatesPartialWriteRollsBack(t *testing.T) {
 	db := openDB(t, e.db)
 	seedCandidate(t, db, "c-pending-old", "pending", now.Add(-30*24*time.Hour).Unix(), 0)
 	seedCandidate(t, db, "c-accepted-old", "accepted", now.Add(-200*24*time.Hour).Unix(), now.Add(-100*24*time.Hour).Unix())
-	memID := seedEdgeSource(t, e)
-	if _, err := db.Exec(`INSERT INTO edges(src,dst,rel) VALUES (?, 'c-accepted-old', 'derived_from')`, memID); err != nil {
-		t.Fatalf("插入 edge: %v", err)
+	if _, err := db.Exec(`INSERT INTO candidate_evidence(candidate_id, evidence_id, created_at)
+		VALUES ('c-accepted-old', 'ev-gc', ?)`, now.Unix()); err != nil {
+		t.Fatalf("插入候选证据: %v", err)
 	}
 
 	undo, err := testkit.FailWritesOn(db, "candidates", "DELETE")
@@ -580,8 +573,8 @@ func TestFaultGCCandidatesPartialWriteRollsBack(t *testing.T) {
 	if n := queryInt(t, db, `SELECT COUNT(*) FROM candidates WHERE id='c-accepted-old'`); n != 1 {
 		t.Fatalf("事务失败后陈旧候选不应被部分删除")
 	}
-	if n := queryInt(t, db, `SELECT COUNT(*) FROM edges WHERE dst='c-accepted-old'`); n != 1 {
-		t.Fatalf("事务失败后 edge 不应被部分删除")
+	if n := queryInt(t, db, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='c-accepted-old'`); n != 1 {
+		t.Fatalf("事务失败后候选证据不应被部分删除")
 	}
 
 	if err := undo(); err != nil {
@@ -595,7 +588,7 @@ func TestFaultGCCandidatesPartialWriteRollsBack(t *testing.T) {
 	if n := queryInt(t, db, `SELECT COUNT(*) FROM candidates WHERE id='c-accepted-old'`); n != 0 {
 		t.Fatalf("恢复后陈旧 accepted 候选应删除")
 	}
-	if n := queryInt(t, db, `SELECT COUNT(*) FROM edges WHERE dst='c-accepted-old'`); n != 0 {
+	if n := queryInt(t, db, `SELECT COUNT(*) FROM candidate_evidence WHERE candidate_id='c-accepted-old'`); n != 0 {
 		t.Fatalf("恢复后 edge 应清理")
 	}
 	if got := queryStr(t, db, `SELECT status FROM candidates WHERE id='c-pending-old'`); got != "expired" {

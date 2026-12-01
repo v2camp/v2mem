@@ -186,8 +186,8 @@ func TestMigrationLegacyDBCountsAndMarks(t *testing.T) {
 	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("user_version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("user_version = %d, want 1", version)
+	if version != CurrentSchemaVersion {
+		t.Fatalf("user_version = %d, want %d", version, CurrentSchemaVersion)
 	}
 	var dirty int
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM observations

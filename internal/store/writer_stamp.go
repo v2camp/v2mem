@@ -22,13 +22,15 @@ import (
 //   - v4：distill_runs 去掉旧窗口时代的表级 UNIQUE(session_id, started_at)。
 //     同 session 同秒多条运行账是 maintain 连续追账的合法形态；旧唯一键会让第 4 条
 //     起直接报错（U5 真实走查发现）。窗口幂等由 evidence_sources.cursor_seq 负责。
-const CurrentSchemaVersion = 4
+//   - v5：删除无读侧消费者的 edges 表与 distill_runs.window_key；Open 用
+//     PRAGMA user_version 记录「迁移已跑完」，已是最新版本的库不再跑兼容迁移。
+const CurrentSchemaVersion = 5
 
 // ErrDBSchemaNewer 表示库由更新的二进制写过，当前二进制只理解更旧的 schema。
 // 调用方应直接用 errors.Is 判定并拒绝打开，而不是尝试降级读。
 var ErrDBSchemaNewer = errors.New("数据库由更新版本的 v2mem 写入")
 
-// db_meta 的键名。用文本键而不是 PRAGMA user_version 的原因见 EnsureWriterStamp 的注释。
+// db_meta 的键名。writer stamp 用文本键做归因；PRAGMA user_version 只做迁移闸门。
 const (
 	metaKeySchemaVersion = "schema_version"
 	metaKeyWrittenBy     = "written_by"
@@ -46,13 +48,11 @@ type WriterStamp struct {
 
 // EnsureWriterStamp 幂等地建表、打戳并校验。返回 ErrDBSchemaNewer 表示必须拒绝打开。
 //
-// 为什么不复用 PRAGMA user_version：
-//   - 它已经被 markLegacyOnce 当成「一次性迁移门控」占用（跑完无条件写 1），
-//     语义是「这段迁移跑过没有」，不是「这个库是什么版本」。
-//   - 两套语义挤同一个整数位必然打架：门控先写 1，版本戳再想往上加就被门控误判成
-//     「已迁移」而跳过；反过来门控也会把版本戳当成自己的进度直接覆盖掉。
-//   - db_meta 是键值表，后续加 last_open_by / migrated_at 都不用再改 DDL，也不必
-//     再抢一个 PRAGMA 整数位。
+// 为什么不复用 PRAGMA user_version 做版本台账：
+//   - 它只适合表达「迁移跑到哪」，不适合回答「谁写过这个库」——后者要文本归因。
+//   - user_version 现在专做迁移闸门：0/1 是 legacy 标记，N 是当前 schema；两种整数
+//     语义都只影响「要不要跑迁移」，不承担业务可见的版本声明。
+//   - db_meta 是键值表，后续加 last_open_by / migrated_at 都不用再改 DDL。
 //
 // 为什么 DDL 写在 Go 里而不是 schema.sql：schema.sql 只对新建库生效
 // （`CREATE TABLE IF NOT EXISTS` 不会给存量库补对象），而存量库恰恰是最需要
