@@ -163,8 +163,32 @@ func (s *Store) migrateIfNeeded() error {
 	if err := ensurePerfIndexes(db); err != nil {
 		return fmt.Errorf("补齐热点索引失败: %w", err)
 	}
+	if err := dropDeprecatedSchema(db); err != nil {
+		return fmt.Errorf("清理废弃结构失败: %w", err)
+	}
 	if err := setSchemaUserVersion(db, CurrentSchemaVersion); err != nil {
 		return fmt.Errorf("写 schema 版本失败: %w", err)
+	}
+	return nil
+}
+
+// dropDeprecatedSchema 删除 v5 起不再使用的表与列。旧库只靠 CREATE IF NOT EXISTS
+// 不会消失，必须在版本闸门内真正 DROP；先删索引再删列。
+func dropDeprecatedSchema(db *sql.DB) error {
+	if _, err := db.Exec(`DROP TABLE IF EXISTS edges`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DROP INDEX IF EXISTS ux_distill_window`); err != nil {
+		return err
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('distill_runs') WHERE name='window_key'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		if _, err := db.Exec(`ALTER TABLE distill_runs DROP COLUMN window_key`); err != nil {
+			return err
+		}
 	}
 	return nil
 }
