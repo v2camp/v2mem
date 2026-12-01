@@ -57,15 +57,13 @@
 - **因此 embedding 不得进 `mem search` 的关键路径**：检索保持 FTS5（<10ms），向量只用于后台 `mem consolidate` 的相似归并。
 - 易混淆点：需要 Docker 的是「模型服务器」（TEI / vLLM / Ollama）和「向量数据库」（Qdrant / Milvus）；ONNX Runtime 是**把模型直接嵌进进程**的那条路，正是反 Docker 的选项。
 
-**图关系：先用 SQLite 递归 CTE，不引入图库。**
+**图关系：当前不建图。**
 
 | 选项 | 结论 |
 |:---|:---|
-| SQLite 递归 CTE + `edges` 表 | ✅ 默认。零新依赖，1-hop 与简单遍历足够 |
-| Kuzu | ⚠️ 正是「SQLite for graphs」（嵌入式 / Cypher / 内置向量+全文），但 **2025-10 已归档、被 Apple 收购、终版 0.11.3、仅余社区 fork**，不作为长期个人资产 |
-| DuckDB + duckpgq | 备选：嵌入式单文件、SQL/PGQ；但列存偏 OLAP，小库不如 SQLite 自然 |
-
-**决策规则**：查询多为 1-hop（"关于 X 我知道什么"）→ 递归 CTE 足够；真出现「A 经 C 到 B」的多跳且反复出现 → 再评估。
+| 不建 `edges` 表 | ✅ 默认。来源由 `candidates.memory_id` / `memory_evidence` 表达，没有读侧消费者 |
+| SQLite 递归 CTE + `edges` 表 | 备选。真出现「A 经 C 到 B」的多跳且反复出现，再建表 |
+| Kuzu / DuckDB + duckpgq | 不引入。前者已归档，后者偏 OLAP，小库不划算 |
 
 ## 4. 数据模型
 
@@ -100,15 +98,6 @@ CREATE TABLE tags (                      -- 多机 / 多工具 / 多工程标记
   PRIMARY KEY (memory_id, key, value)
 );
 CREATE INDEX ix_tags_kv ON tags(key, value);
-
-CREATE TABLE edges (                     -- 图关系（递归 CTE 遍历）
-  src TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  dst TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  rel TEXT NOT NULL,                     -- supersedes|related_to|merged_into|derived_from
-  valid_from INTEGER,
-  valid_to   INTEGER,
-  PRIMARY KEY (src, dst, rel)
-);
 
 CREATE VIRTUAL TABLE fts_mem USING fts5(
   content, content='memories', content_rowid='rowid'

@@ -565,15 +565,6 @@ func (s *Store) commitAcceptView(view *CommitCandidate, expectedRevision int, ac
 		if _, err := writeMemoryEvidence(ctx, q, memoryID, rows, now); err != nil {
 			return err
 		}
-		// 记忆沿用候选 id 后 src 与 dst 同值，自环不表达任何派生关系，跳过；
-		// 「记忆 ← 候选」由 candidates.memory_id 与 id 同值本身表达。
-		if memoryID != cur.ID {
-			if _, err := q.ExecContext(ctx,
-				`INSERT OR IGNORE INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`,
-				memoryID, cur.ID); err != nil {
-				return err
-			}
-		}
 		// 只允许 pending → accepted：并发唯一赢家由 revision CAS 保证，
 		// 第二个写者会看到 0 行而不是覆盖先到者的 memory_id。
 		res, err := q.ExecContext(ctx, `UPDATE candidates
@@ -640,14 +631,6 @@ func (s *Store) replayAccepted(ctx context.Context, q sqlQuerier, cur *CommitCan
 		SET provenance = CASE WHEN provenance IS NULL OR provenance = '' THEN ? ELSE provenance END
 		WHERE id = ?`, prov, cur.MemoryID); err != nil {
 		return nil, err
-	}
-	// 与首次采纳同规则：记忆沿用候选 id 时 src==dst，自环不表达派生关系。
-	if cur.MemoryID != cur.ID {
-		if _, err := q.ExecContext(ctx,
-			`INSERT OR IGNORE INTO edges(src, dst, rel) VALUES (?, ?, 'derived_from')`,
-			cur.MemoryID, cur.ID); err != nil {
-			return nil, err
-		}
 	}
 	// 重放不是「又新建了一条」：created_memory 必须为 0，否则按版本回滚会误删别人的记忆。
 	if err := recordDecision(ctx, q, cur.ID, cur.Revision, evidenceHash, action, actor, reasons,

@@ -57,10 +57,10 @@ func seedAuditLedgers(t *testing.T, db string) {
 		{"d-new", "ok", old + 20},
 	} {
 		if _, err := raw.Exec(`INSERT INTO distill_runs(id, session_id, provider, status, error,
-			cand_count, started_at, finished_at, window_key, bundle_id, executor, model,
+			cand_count, started_at, finished_at, bundle_id, executor, model,
 			model_version, prompt_version, schema_version, generated_count, valid_count,
 			invalid_count, duplicate_count, attempt, source_fingerprint)
-			VALUES(?, 'dead', 'test', ?, '', 0, ?, ?, '', '', '', '', '', '', 0,0,0,0,0,0,'')`,
+			VALUES(?, 'dead', 'test', ?, '', 0, ?, ?, '', '', '', '', '', 0,0,0,0,0,0,'')`,
 			row.id, row.status, row.at, row.at); err != nil {
 			t.Fatalf("插入蒸馏账: %v", err)
 		}

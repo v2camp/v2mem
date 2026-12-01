@@ -260,15 +260,6 @@ func dispatch(args []string) error {
 		err = cmdAccept(args[1:])
 	case "reject":
 		err = cmdReject(args[1:])
-	case "batch":
-		// 已下线：批量准出的归档与回滚由 review rollback 承接。
-		return usageError{msg: "命令 batch 已下线：回滚用 mem review rollback；复核入口见 mem review ls --state all"}
-	case "migrate":
-		// 已下线：summary / summary_idx 外置迁移已随旧库迁移完成。
-		return usageError{msg: "命令 migrate 已下线：summary/summary_idx 外置迁移已完成，无需再执行"}
-	case "candidates":
-		// 已下线：候选查看并入 review 四态视图。
-		return usageError{msg: "命令 candidates 已下线：用 mem review ls --state pending|all"}
 	case "review":
 		err = cmdReview(args[1:])
 	case "repair":

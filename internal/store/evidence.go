@@ -498,7 +498,7 @@ func evidenceTip(prev, eventUID, archiveHash string, seq int) string {
 
 // NextEvidenceBundle 从「最老且有未消费证据」的源取一段连续窗口。
 //
-// 水位只认 evidence_sources.cursor_seq，绝不读 distill_runs.window_key/finished_at：
+// 水位只认 evidence_sources.cursor_seq，绝不读 distill_runs 的时间字段：
 // 后者是旧蒸馏窗口，和证据是否被消费没有关系。
 //
 // 连续性：窗口必须从 cursor_seq+1 开始逐条递增；遇到序号洞时把缺失区间记入

@@ -7,7 +7,7 @@ package main
 //     （与未知子命令同级）。
 // C2 开关收敛：MEM_NO_DISTILL / MEM_NO_COLDSTART / MEM_DISTILL_SPAWN 退役，
 //     MEM_NO_AUTOMATION 是唯一总闸；生产钩子裸跑（无任何 env）行为不变。
-// C6 judge --stats 退役：指向 mem review stats 的引导文案。
+// C6 judge --stats 退役：flag 本身删除，按未定义 flag 报错。
 
 import (
 	"strings"
@@ -85,12 +85,9 @@ func TestColdStartIgnoresRetiredSwitches(t *testing.T) {
 
 // ---------- C6：judge --stats 退役 ----------
 
-func TestCmdJudgeStatsRetiredGuidance(t *testing.T) {
+func TestCmdJudgeStatsFlagRemovedInS12(t *testing.T) {
 	err := cmdJudge([]string{"--db", testDB(t), "--stats"})
-	if err == nil {
-		t.Fatal("judge --stats 已退役，应返回引导错误")
-	}
-	if !strings.Contains(err.Error(), "mem review stats") {
-		t.Fatalf("引导文案必须指向 mem review stats，got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Fatalf("--stats 应按未定义 flag 报错，got %v", err)
 	}
 }

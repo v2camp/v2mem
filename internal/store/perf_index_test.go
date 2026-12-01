@@ -174,6 +174,10 @@ func TestPerfIndexesSurviveLegacyReopen(t *testing.T) {
 			t.Fatalf("drop %s: %v", ix.name, err)
 		}
 	}
+	// 同时把 user_version 降回 0：否则版本闸门会按「已迁移」跳过。
+	if _, err := st.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset user_version: %v", err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}

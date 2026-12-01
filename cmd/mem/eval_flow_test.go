@@ -96,7 +96,7 @@ func TestEvalFlowReadOnly(t *testing.T) {
 
 // 业务表清单与 schema.sql 对齐；db_meta 是 Open 的 writer stamp，不在只读断言内。
 var flowReadOnlyTables = []string{
-	"memories", "tags", "edges", "observations", "evidence_sources",
+	"memories", "tags", "observations", "evidence_sources",
 	"evidence_archives", "evidence_bundles", "evidence_bundle_items",
 	"candidates", "distill_runs", "candidate_evidence", "commit_decisions",
 	"memory_evidence", "read_traces", "read_trace_items", "migration_marks",

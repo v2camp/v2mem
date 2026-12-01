@@ -6,7 +6,7 @@
 //   - 证据身份是 event_uid 与 (source_id, generation, seq)，不是摘要；
 //     同摘要不同 uid 可以共存，不复用旧 AppendObservation 的内容去重。
 //   - Bundle 只从 evidence_sources.cursor_seq 取连续窗口，绝不拿
-//     distill_runs.window_key / finished_at 当水位。
+//     distill_runs 的运行时间当水位。
 package evidence
 
 import (

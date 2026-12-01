@@ -16,9 +16,6 @@ import (
 // 候选是蒸馏 / 导入的隔离区。默认不进 fts_mem，mem search 看不见。
 // 只有 AcceptCandidate 才把正文写进 memories，且记忆沿用候选 id（派生关系由 id 同值表达）。
 
-// ErrAlreadyDistilled 表示这个会话窗口已经成功蒸馏过。
-var ErrAlreadyDistilled = errors.New("该会话窗口已蒸馏")
-
 // Candidate 是隔离区里的一条待采纳事实。
 type Candidate struct {
 	ID        string   `json:"id"`
@@ -104,7 +101,6 @@ type DistillRun struct {
 	CandCount  int    `json:"cand_count"`
 	StartedAt  int64  `json:"started_at"`
 	FinishedAt int64  `json:"finished_at"`
-	WindowKey  string `json:"window_key"`
 }
 
 func marshalObsIDs(ids []string) string {
@@ -513,8 +509,7 @@ func (s *Store) RejectCandidate(idOrPrefix string) (*Candidate, error) {
 // GCCandidates 把超过 pendingAge 的 pending 标为 expired，并删掉超过 acceptedAge 的已定候选行。
 //
 // 不删 memories。默认 pending 7 天、已定候选保留 7 天（与中间数据统一口径）。
-// 删行与清边同事务：edges.dst 没有外键（relaxEdgeDstFK 拆掉了 dst→memories），
-// 候选删后 dst 指向它的边就成孤边——对端回收在这里一并做掉。
+// 删行与候选证据引用同事务，避免留下指向已删候选的引用。
 //
 // quarantined / withdrawn 不在这里删：它们只有在周期关闭、样本写成功后才由
 // GCTransientCandidates 回收，避免 manual `mem gc --candidates` 在没抽样本时删掉分歧证据。
@@ -544,7 +539,7 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	if err != nil {
 		return nil, err
 	}
-	deleted, err := deleteCandidatesWithEdges(tx,
+	deleted, err := deleteCandidatesCascade(tx,
 		`status='accepted' AND decided_at IS NOT NULL AND decided_at < ?`,
 		now.Add(-acceptedAge).Unix())
 	if err != nil {
@@ -552,7 +547,7 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	}
 	// 过期行也要有出口：它们从未被判过，不参与一致率，留着只会让候选表只增不减。
 	// 与 accepted 用同一个保留期，避免两套「多久算老」的口径。
-	deletedExpired, err := deleteCandidatesWithEdges(tx,
+	deletedExpired, err := deleteCandidatesCascade(tx,
 		`status='expired' AND decided_at IS NOT NULL AND decided_at < ?`,
 		now.Add(-acceptedAge).Unix())
 	if err != nil {
@@ -560,7 +555,7 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	}
 	// S13（§2.2 终态保留表）：rejected 带理由码与证据引用保留到到期，再随候选 GC
 	// 一起回收；与 accepted/expired 共用同一个窗口，避免两套「多久算老」。
-	deletedRejected, err := deleteCandidatesWithEdges(tx,
+	deletedRejected, err := deleteCandidatesCascade(tx,
 		`status='rejected' AND decided_at IS NOT NULL AND decided_at < ?`,
 		now.Add(-acceptedAge).Unix())
 	if err != nil {
@@ -568,7 +563,7 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	}
 	// failed 是「可重试但没人管」的中间态，同样按 7 天窗口回收；quarantined /
 	// withdrawn 是分歧样本来源，必须等周期样本写成功后才删（见 GCTransientCandidates）。
-	deletedFailed, err := deleteCandidatesWithEdges(tx,
+	deletedFailed, err := deleteCandidatesCascade(tx,
 		`status='failed' AND decided_at IS NOT NULL AND decided_at < ?`,
 		now.Add(-acceptedAge).Unix())
 	if err != nil {
@@ -583,8 +578,8 @@ func (s *Store) GCCandidates(pendingAge, acceptedAge time.Duration) (*CandGCResu
 	}, nil
 }
 
-// GCTransientCandidates 回收超过 cutoff 的 quarantined / withdrawn 候选（含孤边与
-// 候选证据引用），返回删除行数。
+// GCTransientCandidates 回收超过 cutoff 的 quarantined / withdrawn 候选（含候选证据
+// 引用），返回删除行数。
 //
 // 只由周期关闭在指标与样本都写成功后调用：这两种状态是周期样本的输入，样本没落盘
 // 就删等于把分歧证据丢掉。GCCandidates 刻意不包含它们，manual GC 因此不会误删。
@@ -595,7 +590,7 @@ func (s *Store) GCTransientCandidates(cutoff int64) (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	n, err := deleteCandidatesWithEdges(tx,
+	n, err := deleteCandidatesCascade(tx,
 		`status IN ('quarantined','withdrawn') AND COALESCE(decided_at, created_at) < ?`, cutoff)
 	if err != nil {
 		return 0, err
@@ -606,19 +601,15 @@ func (s *Store) GCTransientCandidates(cutoff int64) (int, error) {
 	return int(n), nil
 }
 
-// deleteCandidatesWithEdges 先清 edges.dst 与候选证据引用、再删候选行（同事务）。
+// deleteCandidatesCascade 先清候选证据引用、再删候选行（同事务）。
 // where 是硬编码的删除条件片段，arg 是它的时间参数；顺序不能反——
-// 候选行先没了，子查询就再也找不到要清的边。
+// 候选行先没了，子查询就再也找不到要清的引用。
 //
 // candidate_evidence 虽有 ON DELETE CASCADE，但显式清有两个理由（与 GCAudit 同口径）：
 // 不依赖连接上的 foreign_keys 开关，且「删候选」与「清引用」在同一事务里可验证回滚。
 // memory_evidence 属于记忆生命周期（memory→evidence），不随候选删除：rejected /
 // accepted 候选都不拥有记忆的证据链，动它会把记忆的溯源目标挖空。
-func deleteCandidatesWithEdges(tx *sql.Tx, where string, arg any) (int64, error) {
-	if _, err := tx.Exec(
-		`DELETE FROM edges WHERE dst IN (SELECT id FROM candidates WHERE `+where+`)`, arg); err != nil {
-		return 0, err
-	}
+func deleteCandidatesCascade(tx *sql.Tx, where string, arg any) (int64, error) {
 	if _, err := tx.Exec(
 		`DELETE FROM candidate_evidence WHERE candidate_id IN (SELECT id FROM candidates WHERE `+where+`)`, arg); err != nil {
 		return 0, err
@@ -630,67 +621,6 @@ func deleteCandidatesWithEdges(tx *sql.Tx, where string, arg any) (int64, error)
 	return res.RowsAffected()
 }
 
-// DistillWindowDone 报告这个会话的观测窗口是否已经成功蒸馏过。
-//
-// empty 也算「已处理」：模型明确说了没有事实，重跑同一窗口只会再烧一次推理，
-// 结果仍然是空。所以空结果同样要占住窗口，否则空会话会被无限重复蒸馏。
-func (s *Store) DistillWindowDone(sessionID, windowKey string) (bool, error) {
-	if sessionID == "" || windowKey == "" {
-		return false, nil
-	}
-	var n int
-	err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM distill_runs
-		  WHERE session_id = ? AND window_key = ? AND status IN ('ok','empty')`,
-		sessionID, windowKey).Scan(&n)
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
-}
-
-// SaveDistillRun 记下一次蒸馏。成功且窗口键冲突时返回 ErrAlreadyDistilled。
-func (s *Store) SaveDistillRun(r DistillRun) error {
-	if r.ID == "" {
-		r.ID = newID()
-	}
-	now := time.Now().Unix()
-	if r.StartedAt == 0 {
-		r.StartedAt = now
-	}
-	if r.FinishedAt == 0 {
-		r.FinishedAt = now
-	}
-	// 只有「拿到了确定结论」的运行才占窗口：ok 和 empty 都是确定结论，
-	// fail / partial / skipped 都留空，让下轮还能重试。
-	if r.Status != "ok" && r.Status != "empty" {
-		r.WindowKey = ""
-	}
-	for i := 0; i < 3; i++ {
-		_, err := s.db.Exec(`INSERT INTO distill_runs(
-			id, session_id, provider, status, error, cand_count, started_at, finished_at, window_key
-		) VALUES (?,?,?,?,?,?,?,?,?)`,
-			r.ID, r.SessionID, r.Provider, r.Status, r.Error, r.CandCount,
-			r.StartedAt, r.FinishedAt, r.WindowKey)
-		if err == nil {
-			return nil
-		}
-		msg := err.Error()
-		if strings.Contains(msg, "window_key") {
-			return ErrAlreadyDistilled
-		}
-		if strings.Contains(msg, "started_at") {
-			r.StartedAt++
-			r.FinishedAt = r.StartedAt
-			r.ID = newID()
-			continue
-		}
-		return err
-	}
-	return ErrAlreadyDistilled
-}
-
 // SessionsNeedingDistill / ObservationsForDistill（旧规则蒸馏双轨的取数口）已随
 // S12 命令面收编（design-data-lifecycle §12.1）退役：自动写侧只剩 proposal 单轨，
-// 从证据 Bundle 取数，不再按观测水位挑会话。蒸馏游标（distill_runs）语义由
-// DistillWindowDone / SaveDistillRun 保留，供审计 GC 与 R12 判据继续使用。
+// 从证据 Bundle 取数，不再按观测水位挑会话。

@@ -47,7 +47,7 @@
 | 归档 → Bundle | 连续发窗、0 提案 noop 水位、序号洞不阻塞健康源 |
 | Bundle → executor | 规则/模型两 executor 同契约；失败→failed 不算 noop |
 | 候选 → 裁决 | 矩阵全分支（Defer/Conflict/AutoCommit）；模型输出非法→failed 不入库 |
-| 裁决 → 记忆 | 幂等键、revision CAS、edges/memory_evidence 绑定完整 |
+| 裁决 → 记忆 | 幂等键、revision CAS、memory_evidence 绑定完整 |
 | 记忆 → 终态 | 撤回/修正/按版本回滚（人工修正条目跳过并报告） |
 | → GC | 引用保护全集不误删；读回校验失败拒绝扩大 GC |
 

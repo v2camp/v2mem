@@ -51,17 +51,6 @@ CREATE TABLE IF NOT EXISTS tags (
 );
 CREATE INDEX IF NOT EXISTS ix_tags_kv ON tags(key, value);
 
--- dst 不再外键到 memories：derived_from 的对端是 candidate id（或 obs id），
--- 不是记忆。src 仍级联删除。旧库由 Open 里的 relaxEdgeDstFK 拆掉 dst 外键。
-CREATE TABLE IF NOT EXISTS edges (
-  src        TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  dst        TEXT NOT NULL,
-  rel        TEXT NOT NULL,
-  valid_from INTEGER,
-  valid_to   INTEGER,
-  PRIMARY KEY (src, dst, rel)
-);
-
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_mem USING fts5(
   content_idx,
   content = 'memories',
@@ -199,7 +188,6 @@ CREATE TABLE IF NOT EXISTS distill_runs (
   cand_count    INTEGER NOT NULL DEFAULT 0,
   started_at    INTEGER NOT NULL,
   finished_at   INTEGER NOT NULL,
-  window_key    TEXT NOT NULL DEFAULT '', -- 旧蒸馏窗口键；新 Proposal 不再用它做游标
   bundle_id     TEXT NOT NULL DEFAULT '',
   executor      TEXT NOT NULL DEFAULT '', -- host|local|byok|none
   model         TEXT NOT NULL DEFAULT '',
@@ -214,10 +202,7 @@ CREATE TABLE IF NOT EXISTS distill_runs (
   source_fingerprint TEXT NOT NULL DEFAULT ''
 );
 -- 不再建 UNIQUE(session_id, started_at)：同 session 同一秒多条运行账是合法形态
--- （maintain 一次追账处理多个窗口）。窗口幂等由部分索引 ux_distill_window 保护，
--- 该索引在 Open 里等 ensureColumn 补完 window_key 之后再建。
--- ux_distill_window 不放在这里：旧库的 distill_runs 还没有 window_key，
--- 索引要等 Open 里 ensureColumn 之后再建。
+-- （maintain 一次追账处理多个窗口）。窗口幂等由 evidence_sources.cursor_seq 负责。
 
 -- T1.0 Evidence 账本。只登记来源、归档段、连续 Bundle 与条目；
 -- 真正的原始字节由 internal/evidence 写到本地 gzip segment。

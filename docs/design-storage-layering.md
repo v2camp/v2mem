@@ -68,7 +68,7 @@ v2mem 已经在做这件事，本文是收敛与补全，不是另起一套：
 |:---|:---|:---|
 | `observations` | `id` / `event_uid` / `source_id` / `source_seq` / `content_hash` / `archive_hash` / `raw_record_hash` / `raw_ref` / `channel` / `event` / `created_at` / `occurred_at_ns` / `parser_version` | `summary` / `summary_idx` → JSONL（一律外置，见 §8-2） |
 | `evidence_archives` | **整表**（账与引用） | 正文已在 gzip JSONL，无需再动 |
-| `evidence_sources` / `memories` / `candidates` / `commit_decisions` / `distill_runs` / `edges` / `hook_dedup` / `db_meta` / `migration_marks` / `tags` | 整表 | — |
+| `evidence_sources` / `memories` / `candidates` / `commit_decisions` / `distill_runs` / `hook_dedup` / `db_meta` / `migration_marks` / `tags` | 整表 | — |
 | `read_traces` / `read_trace_items` | `feedback` / `feedback_reason` / `feedback_at`、判据依赖的计数列 | `raw_query` / `focus_query` / `gate_reason` / `signals_json` 等只写不改的诊断字段 → JSONL（P2，须先确认 `ops-watch.md` 判据依赖） |
 | `fts_mem_*` | 整组保留 | — |
 | `fts_obs_*` | **整组保留精简索引**（见 §8-3） | — |

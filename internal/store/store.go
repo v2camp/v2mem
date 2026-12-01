@@ -85,89 +85,99 @@ func Open(path string) (*Store, error) {
 	}
 	// 版本台账：确认「这个库不是更新版本写的」之后再动结构。
 	//
-	// 位置在建表之后、各 ensureColumn 迁移之前：库比当前二进制新时立刻退出，
+	// 位置在建表之后、迁移之前：库比当前二进制新时立刻退出，
 	// 不拿旧假设去 ALTER 别人的表（旧二进制 `ensureColumn` 的 DDL 可能与新 schema
 	// 冲突，那种失败比「拒绝打开」难诊断得多）。
-	// 首次打戳发生在迁移之前**无害**：迁移是无条件幂等执行的，不靠台账跳过任何一步；
-	// 台账只回答「谁写过这个库」，不回答「迁移跑到哪了」（那是 user_version 的活）。
 	if _, err := EnsureWriterStamp(context.Background(), db, BinVersion(), time.Now().Unix()); err != nil {
 		db.Close()
 		return nil, err
 	}
-	// source 列是后加的：既有库没有该列，幂等补齐（ALTER 已存在列会报错，先探测）。
-	if err := ensureColumn(db, "memories", "source", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 source 列失败: %w", err)
-	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ix_mem_source ON memories(source)`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("建 source 索引失败: %w", err)
-	}
-	// provenance 列是后加的：存量行保持 NULL（无溯源），幂等 ALTER。
-	if err := ensureColumn(db, "memories", "provenance", "TEXT"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 provenance 列失败: %w", err)
-	}
-	if err := ensureCaptureSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 channel/event_id 失败: %w", err)
-	}
-	if err := ensureColumn(db, "distill_runs", "window_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 distill_runs.window_key 失败: %w", err)
-	}
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_distill_window
-		ON distill_runs(session_id, window_key) WHERE window_key <> ''`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("建蒸馏窗口索引失败: %w", err)
-	}
-	if err := relaxEdgeDstFK(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 edges.dst 外键失败: %w", err)
-	}
 	st := &Store{db: db, path: path, summaryExternal: summaryExternalMigrated(db)}
-	// 词库加载失败不致命：检索不该因辅助配置坏了而崩。
-	_ = st.reloadSynonyms()
+	if err := st.migrateIfNeeded(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// 签名可能因 import 直插或旧库缺列而缺失；只补缺失行，不随 schema 版本跳过。
 	if err := st.backfillSigs(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("补齐 MinHash 签名失败: %w", err)
 	}
-	if err := ensureSummaryExternalSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("补齐外置内容 schema 失败: %w", err)
+	// 词库加载失败不致命：检索不该因辅助配置坏了而崩。
+	_ = st.reloadSynonyms()
+	return st, nil
+}
+
+// migrateIfNeeded 只在 user_version 落后时跑一次兼容迁移。
+//
+// 迁移必须幂等且能从中断处重试；全部成功后才把 user_version 推到当前版本。
+// 已是最新的库直接返回，Open 的热路径不再执行十几条 ensureColumn/DROP INDEX。
+func (s *Store) migrateIfNeeded() error {
+	v, err := schemaUserVersion(s.db)
+	if err != nil {
+		return fmt.Errorf("读 schema 版本失败: %w", err)
 	}
-	if st.summaryExternal {
+	if v >= CurrentSchemaVersion {
+		return nil
+	}
+	db := s.db
+	// source 列是后加的：既有库没有该列，幂等补齐（ALTER 已存在列会报错，先探测）。
+	if err := ensureColumn(db, "memories", "source", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("迁移 source 列失败: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ix_mem_source ON memories(source)`); err != nil {
+		return fmt.Errorf("建 source 索引失败: %w", err)
+	}
+	// provenance 列是后加的：存量行保持 NULL（无溯源），幂等 ALTER。
+	if err := ensureColumn(db, "memories", "provenance", "TEXT"); err != nil {
+		return fmt.Errorf("迁移 provenance 列失败: %w", err)
+	}
+	if err := ensureCaptureSchema(db); err != nil {
+		return fmt.Errorf("迁移 channel/event_id 失败: %w", err)
+	}
+	s.summaryExternal = summaryExternalMigrated(db)
+	if err := ensureSummaryExternalSchema(db); err != nil {
+		return fmt.Errorf("补齐外置内容 schema 失败: %w", err)
+	}
+	if s.summaryExternal {
 		if err := ensureStandaloneObsFTS(db); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("补齐独立观测检索失败: %w", err)
+			return fmt.Errorf("补齐独立观测检索失败: %w", err)
 		}
 	} else if err := ensureObservationSearch(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("补齐观测检索失败: %w", err)
+		return fmt.Errorf("补齐观测检索失败: %w", err)
 	}
 	if err := ensureEvidenceSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 Evidence schema 失败: %w", err)
+		return fmt.Errorf("迁移 Evidence schema 失败: %w", err)
 	}
 	// schema v4：去掉 distill_runs 旧窗口时代的 UNIQUE(session_id, started_at)。
 	// 必须排在 ensureEvidenceSchema 之后：旧库缺 bundle_id 等后加列，先补列再重建。
 	if err := ensureDistillRunsSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移 distill_runs schema 失败: %w", err)
+		return fmt.Errorf("迁移 distill_runs schema 失败: %w", err)
 	}
 	// S10a：复核状态列（schema v3）。补列的那一次顺带回填直写来源，见 ensureReviewSchema。
 	if err := ensureReviewSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("迁移复核 schema 失败: %w", err)
+		return fmt.Errorf("迁移复核 schema 失败: %w", err)
 	}
 	// S14：大库热点索引（docs/design-storage-layering.md §9）。存量库在
 	// ensureColumn 补齐 source_id / bundle_id 等后加列之前建索引会失败，
 	// 所以全部经这里幂等补齐，schema.sql 里只放列随表原生的那部分。
 	if err := ensurePerfIndexes(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("补齐热点索引失败: %w", err)
+		return fmt.Errorf("补齐热点索引失败: %w", err)
 	}
-	return st, nil
+	if err := setSchemaUserVersion(db, CurrentSchemaVersion); err != nil {
+		return fmt.Errorf("写 schema 版本失败: %w", err)
+	}
+	return nil
+}
+
+func schemaUserVersion(db *sql.DB) (int, error) {
+	var v int
+	err := db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	return v, err
+}
+
+func setSchemaUserVersion(db *sql.DB, v int) error {
+	_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v))
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -263,73 +273,6 @@ func ensureCaptureSchema(db *sql.DB) error {
 	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_obs_event
 		ON observations(event_id) WHERE event_id <> ''`)
-	return err
-}
-
-// relaxEdgeDstFK 拆掉 edges.dst → memories 的外键。
-//
-// derived_from 的对端是候选 id，不是记忆。src 仍引用 memories 并级联删除。
-// 新库的 schema 已经是这个形状；这里只改第一波建出来的旧表。
-func relaxEdgeDstFK(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA foreign_key_list(edges)`)
-	if err != nil {
-		return err
-	}
-	dstFK := false
-	for rows.Next() {
-		var id, seq int
-		var table, from, to, onUpdate, onDelete, match string
-		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDelete, &match); err != nil {
-			rows.Close()
-			return err
-		}
-		if from == "dst" {
-			dstFK = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if !dstFK {
-		return nil
-	}
-
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
-		return err
-	}
-	defer conn.ExecContext(ctx, `PRAGMA foreign_keys=ON`)
-	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
-		return err
-	}
-	stmts := []string{
-		`CREATE TABLE edges_dst_relaxed (
-		  src TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-		  dst TEXT NOT NULL,
-		  rel TEXT NOT NULL,
-		  valid_from INTEGER,
-		  valid_to INTEGER,
-		  PRIMARY KEY (src, dst, rel)
-		)`,
-		`INSERT INTO edges_dst_relaxed(src, dst, rel, valid_from, valid_to)
-		 SELECT src, dst, rel, valid_from, valid_to FROM edges`,
-		`DROP TABLE edges`,
-		`ALTER TABLE edges_dst_relaxed RENAME TO edges`,
-	}
-	for _, q := range stmts {
-		if _, err := conn.ExecContext(ctx, q); err != nil {
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
-			return err
-		}
-	}
-	_, err = conn.ExecContext(ctx, `COMMIT`)
 	return err
 }
 
@@ -1512,7 +1455,7 @@ func (s *Store) List(q ListQuery) ([]Hit, error) {
 // 用白名单而非黑名单枚举数据表，避免以后加影子表时又被算进来。
 var statsDataTables = []string{
 	"memories", "observations", "candidates", "distill_runs",
-	"read_traces", "read_trace_items", "tags", "edges", "mem_sigs",
+	"read_traces", "read_trace_items", "tags", "mem_sigs",
 	"evidence_sources", "evidence_archives", "evidence_bundles", "evidence_bundle_items",
 	"candidate_evidence", "commit_decisions", "memory_evidence",
 }
