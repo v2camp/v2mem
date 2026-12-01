@@ -105,7 +105,8 @@ cmd/mem/            CLI 入口（命令名 mem）
   hook.go           钩子入口（读 stdin、注入、审计埋点）
   init.go           配置生成：扫描选择、合并写入、指令块
   level1.go         ingest（机械化搬运）与 budget（体量守卫）
-  measure.go        audit / eval recall / eval write / eval activity
+  measure.go        audit / eval recall / eval write / eval activity / eval flow
+  eval_distill.go   eval distill：窗口内 distill_runs 汇总（R12 权威源，mode=ro 只读）
   mcp.go            MCP stdio server（initialize/tools list/call，读写 5 工具 + 候选裁决 3 工具）
 internal/
   store/            SQLite + FTS5、schema、生命周期、跨设备归并、相似归并

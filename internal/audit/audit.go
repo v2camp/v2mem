@@ -52,6 +52,9 @@ type Record struct {
 	// Source 仅写侧使用：标记写入来源（human|llm|ingest|harness-summary|bench|test|distill-accept）。
 	// 用量视图默认排除 bench/test/distill-pending，避免程序化灌库污染统计。
 	Source string `json:"source,omitempty"`
+	// BundleID 仅 distill 事件使用：让派生投影能与 distill_runs（权威账）逐条对账。
+	// 自动 maintain 路径不写审计，该字段目前只在手工 mem distill --proposal 时出现。
+	BundleID string `json:"bundle_id,omitempty"`
 	// Provider / Count / Failed 用于 distill / accept / reject。
 	Provider string `json:"provider,omitempty"`
 	// Count 不用 omitempty：蒸馏/采纳失败时 Count=0，字段消失会让「0 条」和

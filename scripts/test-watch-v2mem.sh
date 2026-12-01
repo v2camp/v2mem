@@ -6,8 +6,8 @@ set -euo pipefail
 # 的分级边界，逐格对应 docs/ops-watch.md §3 判据表。
 # 用临时 V2MEM_DIR + mem stub，不触碰生产库；只断言 --json 输出的级别。
 # 重点守住四条口径：R8 按工程分组取最老年龄的最大值（跨工程不相加、条数不判级）、R10 只取 stop
-# （不与 obs-append 双计）、无样本记 INFO 而非 PASS、R12 判级只依赖 audit
-# （eval activity 读不到时仍须独立判级）。R14 的口径是**落盘量**：样本必须实写
+# （不与 obs-append 双计）、无样本记 INFO 而非 PASS、R12 判级只依赖 distill_runs 权威源
+# （eval distill 不可用时降级回审计，仍须独立判级）。R14 的口径是**落盘量**：样本必须实写
 # 到 evidence 目录（APFS 上 truncate 的稀疏文件 du 记 0），且只判字节不判条数。
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WATCH="$ROOT/scripts/watch-v2mem.sh"
@@ -65,7 +65,14 @@ case "${1:-}" in
       printf '{"states":{"pending":%s,"summary":[],"quarantined":[],"failed":[]},"counts":{"pending":0,"summary":0,"quarantined":0,"failed":0}}\n' "${STUB_CAND_JSON:-[]}"
     fi
     ;;
-  eval) printf '%s\n' "${STUB_ACTIVITY_JSON:-}" ;;
+  # eval activity 读审计；eval distill 是 R12 的权威源（distill_runs）。
+  eval)
+    if [ "${2:-}" = "distill" ]; then
+      printf '%s\n' "${STUB_DISTILL_JSON:-}"
+    else
+      printf '%s\n' "${STUB_ACTIVITY_JSON:-}"
+    fi
+    ;;
   # 任何写子命令都会落一个标记文件：⑥ 的「除 watch-state.json 外无写入」才有牙。
   gc|maintain|accept|reject|consolidate|import|ingest)
     : > "${STUB_WRITE_MARK:-/dev/null}" ;;
@@ -114,9 +121,10 @@ SETTINGS
 }
 
 # run_watch <dir> [candidates_json] [activity_json] [proj_stats] [total] [stats_json]
+#         [distill_json]
 run_watch() {
   local d="$1" cands="${2:-[]}" activity="${3:-}" proj_stats="${4:-}" total="${5:-}"
-  local stats_json="${6:-}"
+  local stats_json="${6:-}" distill_json="${7:-}"
   V2MEM_DIR="$d/v2mem" \
   WORKBUDDY_CONFIG_DIR="$d/wb" \
   HOME="$d/home" \
@@ -126,20 +134,23 @@ run_watch() {
   STUB_PROJ_STATS="$proj_stats" \
   STUB_TOTAL="$total" \
   STUB_STATS_JSON="$stats_json" \
+  STUB_DISTILL_JSON="$distill_json" \
   STUB_ARGV_LOG="$ARGV_LOG" \
   STUB_WRITE_MARK="$d/v2mem/write-mark.db" \
     bash "$WATCH" --json 2>/dev/null || true
 }
 
 # run_case <名称> <stop_ms|none> <wal_frames> <obs_append> <candidates_json>
-#          [audit_extra] [activity_json] [audit_lines] [prompts_json] [proj_stats] [total] [stats_json]
+#          [audit_extra] [activity_json] [audit_lines] [prompts_json] [proj_stats] [total]
+#          [stats_json] [distill_json]
 run_case() {
   local name="$1" stop_ms="$2" frames="$3" with_obs="$4" cands="$5"
   local extra_audit="${6:-}" activity="${7:-}" audit_lines="${8:-}"
   local prompts="${9:-}" proj_stats="${10:-}" total="${11:-}" stats_json="${12:-}"
+  local distill_json="${13:-}"
   local d="$TMP/$name"
   build_fixture "$d" "$stop_ms" "$frames" "$with_obs" "$extra_audit" "$audit_lines" "$prompts"
-  run_watch "$d" "$cands" "$activity" "$proj_stats" "$total" "$stats_json"
+  run_watch "$d" "$cands" "$activity" "$proj_stats" "$total" "$stats_json" "$distill_json"
 }
 
 # assert_case <名称> <stop_ms|none> <wal_frames> <obs> <cands> <R10> <R11> [R8] [R9]
@@ -166,8 +177,10 @@ assert_case() {
 
 EMPTY='[]'
 
-# R12 夹具：造 distill 审计行与 mem eval activity --json 的返回。
-# 判级只依赖前者；后者只补诊断文案，所以要单独测「读不到也不影响判级」。
+# R12 夹具：两种源各一套。
+# 权威源是 distill_runs（`mem eval distill --json`），审计行只用于「旧二进制降级」场景——
+# 自动 maintain 路径根本不写 event=distill，拿审计造 PASS 会掩盖 2026-11-29 那种
+# 「库内 41 条 noop、审计 0 条」的误报，所以正向用例一律走 dsummary。
 dline() {
   printf '{"ts":%s,"event":"distill","source":"%s","provider":"%s","mode":"%s","failed":%s}\n' "$NOW" "$1" "$2" "$3" "$4"
 }
@@ -175,12 +188,22 @@ decline() { printf '{"ts":%s,"event":"%s"}\n' "$NOW" "$1"; }
 activity_json() {
   jq -nc --arg v "$1" '{exists:true, verdict:$v, summary:{observations:1,distill_ok:1,distill_fail:0,accepts:0,rejects:0}}'
 }
+# dsummary <total> <fail> [rules] [empty] [backlog] —— 与 SummarizeDistillRuns 的字段对齐。
+dsummary() {
+  jq -nc --argjson t "$1" --argjson f "$2" --argjson r "${3:-0}" \
+         --argjson e "${4:-0}" --argjson b "${5:-0}" \
+    '{since:"12h",cutoff:0,source:"distill_runs",
+      summary:{total:$t,ok:($t-$f-$e),noop:$e,fail:$f,backlog:$b,
+               quarantined:0,empty:$e,rules:$r,bundles:$t}}'
+}
 
-# assert_r12 <名称> <obs yes/no> <audit_extra> <activity_json> <want_level> [detail 子串]
+# assert_r12 <名称> <obs yes/no> <audit_extra> <activity_json> <want_level>
+#            [detail 子串] [distill_json]
 assert_r12() {
   local name="$1" with_obs="$2" extra="$3" activity="$4" want="$5" needle="${6:-}"
+  local distill="${7:-}"
   local out got detail
-  out="$(run_case "$name" 100 0 "$with_obs" "$EMPTY" "$extra" "$activity")"
+  out="$(run_case "$name" 100 0 "$with_obs" "$EMPTY" "$extra" "$activity" '' '' '' '' '' "$distill")"
   got="$(printf '%s' "$out" | jq -r '.items[] | select(.id=="R12") | .level')"
   detail="$(printf '%s' "$out" | jq -r '.items[] | select(.id=="R12") | .detail')"
   if [ "$got" != "$want" ]; then
@@ -623,18 +646,34 @@ assert_case r8_read_fail       100 0 no 'not-json' PASS PASS WARN WARN
 # R12 边界：无样本 INFO / 有蒸馏且 0 失败 PASS / 断链 WARN / 失败 1–3 WARN / >3 FAIL。
 # 无样本也要复述四段计数（观测/蒸馏分流/合法空/失败/裁决）：INFO 不比别的级别少信息，
 # 2026-11-15 起连续四个窗口的 INFO 分支都丢了 D12，靠人工发现。
+#
+# 正向用例一律喂 distill_runs（dsummary），审计行只出现在降级与旧 mode 两个用例里：
+# 2026-11-29 的误报正是「自动 maintain 不写审计」，若仍拿审计造 PASS，那个场景永远复现不出来。
 assert_r12 r12_no_sample        no  '' '' INFO '观测 0'
-assert_r12 r12_pass_rules       yes "$(dline proposal rules ok false)$(dline proposal rules empty false)" "$(activity_json '本次任务有沉淀')" PASS 'rules 2'
-assert_r12 r12_broken_chain     yes '' '' WARN 'MEM_NO_AUTOMATION'
-assert_r12 r12_fail_1           yes "$(dline proposal rules fail true)" '' WARN
-assert_r12 r12_fail_3           yes "$(dline proposal rules fail true)$(dline proposal rules fail true)$(dline proposal rules fail true)" '' WARN
-assert_r12 r12_fail_4           yes "$(dline proposal rules fail true)$(dline proposal rules fail true)$(dline proposal rules fail true)$(dline proposal rules fail true)" '' FAIL
-assert_r12 r12_provider_split   yes "$(dline proposal rules ok false)$(dline proposal none empty false)" '' PASS 'rules 1 · 其他 1'
-assert_r12 r12_empty_not_fail   yes "$(dline proposal rules empty false)$(dline proposal rules noop false)" '' PASS '合法空 2'
-assert_r12 r12_invalid_mode     yes "$(dline proposal rules invalid false)" '' WARN
-assert_r12 r12_activity_badjson yes "$(dline proposal rules ok false)" 'not-json' PASS
-assert_r12 r12_activity_verdict yes "$(dline proposal rules ok false)" "$(activity_json '有观测无采纳')" PASS '有观测无采纳'
-assert_r12 r12_decisions_shown  yes "$(dline proposal rules ok false)$(decline accept)$(decline reject)" '' PASS 'accept 1 reject 1'
+# 回归（2026-11-29 现场）：审计 0 条蒸馏、库内 41 条 rules noop → 必须 PASS 且标明权威源。
+assert_r12 r12_authority_wins   yes '' "$(activity_json '本次任务有沉淀')" PASS '源 distill_runs · rules 41' "$(dsummary 41 0 41)"
+# 权威源优先于审计：审计有 4 条失败、运行账 0 失败 → 按运行账判 PASS。
+assert_r12 r12_authority_beats_audit yes \
+  "$(dline proposal rules fail true)$(dline proposal rules fail true)$(dline proposal rules fail true)$(dline proposal rules fail true)" \
+  '' PASS '失败 0' "$(dsummary 4 0 4)"
+# 降级：子命令不可用（旧二进制）时回审计口径，级别不变，detail 必须标明读到的是审计。
+assert_r12 r12_degrade_to_audit  yes "$(dline proposal rules ok false)$(dline proposal rules empty false)" '' PASS '源 audit'
+assert_r12 r12_degrade_invalid_mode yes "$(dline proposal rules invalid false)" '' WARN '源 audit'
+# 断链两路：降级时审计空、权威源下运行账空，都判 WARN（不判 FAIL 的依据见 §5）。
+assert_r12 r12_broken_chain      yes '' '' WARN 'MEM_NO_AUTOMATION'
+assert_r12 r12_broken_chain_auth yes '' '' WARN '0 条蒸馏运行账（源 distill_runs）' "$(dsummary 0 0)"
+assert_r12 r12_fail_1            yes '' '' WARN '失败 1' "$(dsummary 1 1 1)"
+assert_r12 r12_fail_3            yes '' '' WARN '失败 3' "$(dsummary 3 3 3)"
+assert_r12 r12_fail_4            yes '' '' FAIL '失败 4' "$(dsummary 4 4 4)"
+# backlog 计入失败（与失败集合 status ∈ {fail,partial,invalid,backlog} 对齐）；
+# quarantined 是人工出口，不计失败率——否则修好的隔离区会让 R12 长期 WARN。
+assert_r12 r12_backlog_is_fail   yes '' '' WARN '失败 1' "$(dsummary 2 0 2 0 1)"
+assert_r12 r12_quarantine_ok     yes '' '' PASS '失败 0' "$(dsummary 1 0 1 | jq -c '.summary.quarantined=1')"
+assert_r12 r12_provider_split    yes '' '' PASS 'rules 1 · 其他 1' "$(dsummary 2 0 1)"
+assert_r12 r12_empty_not_fail    yes '' '' PASS '合法空 2' "$(dsummary 2 0 2 2)"
+assert_r12 r12_activity_badjson  yes '' 'not-json' PASS '源 distill_runs' "$(dsummary 1 0 1)"
+assert_r12 r12_activity_verdict  yes '' "$(activity_json '有观测无采纳')" PASS '有观测无采纳' "$(dsummary 1 0 1)"
+assert_r12 r12_decisions_shown   yes "$(decline accept)$(decline reject)" '' PASS 'accept 1 reject 1' "$(dsummary 1 0 1)"
 
 # R13 夹具：iline 造带 inject_bytes 的读侧记录；oldline 造升级前无该字段的旧记录。
 iline()   { printf '{"ts":%s,"event":"%s","inject_bytes":%s}\n' "$NOW" "${2:-session-start}" "$1"; }
