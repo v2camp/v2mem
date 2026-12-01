@@ -22,19 +22,19 @@ func TestEvalDistillJSONReadsDistillRuns(t *testing.T) {
 	now := time.Now().Unix()
 	if _, err := st.DB().Exec(`INSERT INTO distill_runs(
 		id, session_id, provider, status, error, cand_count, started_at, finished_at,
-		window_key, bundle_id, executor, model, model_version, prompt_version,
+		bundle_id, executor, model, model_version, prompt_version,
 		schema_version, generated_count, valid_count, invalid_count, duplicate_count,
 		attempt, source_fingerprint)
-		VALUES('run-a','s','rules','noop','',0,?,?,'','bnd-a','rules','','','',0,0,0,0,0,0,'')`,
+		VALUES('run-a','s','rules','noop','',0,?,?,'bnd-a','rules','','','',0,0,0,0,0,0,'')`,
 		now, now); err != nil {
 		t.Fatalf("插入 noop 运行账: %v", err)
 	}
 	if _, err := st.DB().Exec(`INSERT INTO distill_runs(
 		id, session_id, provider, status, error, cand_count, started_at, finished_at,
-		window_key, bundle_id, executor, model, model_version, prompt_version,
+		bundle_id, executor, model, model_version, prompt_version,
 		schema_version, generated_count, valid_count, invalid_count, duplicate_count,
 		attempt, source_fingerprint)
-		VALUES('run-b','s','rules','ok','',1,?,?,'','bnd-b','rules','','','',0,1,1,0,0,0,'')`,
+		VALUES('run-b','s','rules','ok','',1,?,?,'bnd-b','rules','','','',0,1,1,0,0,0,'')`,
 		now, now); err != nil {
 		t.Fatalf("插入 ok 运行账: %v", err)
 	}
