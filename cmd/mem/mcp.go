@@ -44,7 +44,7 @@ type mcpTool struct {
 var mcpTools = []mcpTool{
 	{
 		Name:        "search",
-		Description: "全文检索。layer=memory（默认）只查已定记忆；layer=observation 查近期操作痕迹；layer=both 两层交错并在每条带 layer。开场注入不会自动带痕迹，要查「刚才做了什么 / 改过哪个文件」时自己把 layer 设为 observation。",
+		Description: "当用户问及过去做过什么、某个决定为什么这么定、上次做到哪、之前踩过什么坑，而当前上下文没有答案时，先用它检索，不要凭空回答。layer=memory（默认）只查已定记忆；layer=observation 查近期操作痕迹；layer=both 两层交错并在每条带 layer。开场注入不会自动带痕迹，要查「刚才做了什么 / 改过哪个文件」时把 layer 设为 observation。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -59,7 +59,7 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "add",
-		Description: "写入一条记忆（一条只写一个原子事实；相同内容自动覆盖，不会重复）。content 必填。默认 source=llm、channel=agent，写入前打码密钥。",
+		Description: "当本次会话产生了值得跨会话复用的结论、决定、踩过的坑或用户偏好时，写入一条记忆（一条只写一个原子事实；相同内容自动覆盖，不会重复）。content 必填。默认 source=llm、channel=agent，写入前打码密钥。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -75,7 +75,7 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "ls",
-		Description: "列出库里的记忆（不需要查询词）。默认按工程分组列出全部。",
+		Description: "需要总览库里有哪些记忆、或不确定该用什么检索词时，用它列出（不需要查询词）。默认按工程分组列出全部。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -88,7 +88,7 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "touch",
-		Description: "记录一次命中：刷新 last_seen_at、累加 access_count。用上某条记忆后调用它，防止该记忆被遗忘机制回收。",
+		Description: "当检索结果或开场注入中的某条记忆被实际用于回答或决策时调用：刷新 last_seen_at、累加 access_count，防止该记忆被遗忘机制回收。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -99,7 +99,7 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "recall_context",
-		Description: "只读。按 query 检索并把类码与命中拼成一段可注入文本。layer 与 search 相同，默认 memory。有 hook 注入时不必每轮调用。不写库。",
+		Description: "只读。开场注入未覆盖、需要带类码的完整片段时，按 query 检索并拼成一段可注入文本；注入已覆盖时不要重复调用。layer 与 search 相同，默认 memory。不写库。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
