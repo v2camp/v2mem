@@ -118,7 +118,7 @@ func cmdInit(args []string) error {
 		return err
 	}
 	if *pipeline == "new" {
-		report, err := installCore(installOptions{GitRemote: *gitRemote, NoGit: *noGit, Migrate: *migrate})
+		report, err := installCore(installOptions{Harnesses: splitList(*harnessFlag), GitRemote: *gitRemote, NoGit: *noGit, Migrate: *migrate})
 		if err != nil {
 			return err
 		}
