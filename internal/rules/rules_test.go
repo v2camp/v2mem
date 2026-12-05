@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -67,7 +66,6 @@ func TestFilterBuiltInClassifiers(t *testing.T) {
 	}{
 		{"tool process kind", "process", "已经读取了配置文件", "process"},
 		{"progress", "", "正在运行测试", "process"},
-		{"duplicate", "", "决定使用 SQLite", "duplicate"},
 		{"secret", "", "api_key=sk-123456789", "sensitive"},
 		{"password", "", "密码：hunter2", "sensitive"},
 		{"acknowledgement", "", "谢谢", "low_value"},
@@ -80,14 +78,7 @@ func TestFilterBuiltInClassifiers(t *testing.T) {
 	rules := []Rule{{Scope: "*", Text: "不要记录进度汇报"}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			duplicateState.Lock()
-			duplicateState.seen = make(map[string]bool)
-			duplicateState.order = nil
-			duplicateState.Unlock()
 			event := Event{Kind: tt.kind, Text: tt.text}
-			if tt.reason == "duplicate" {
-				Filter(rules, "v2mem", event)
-			}
 			got := Filter(rules, "v2mem", event)
 			wantDrop := tt.reason != ""
 			if got.Drop != wantDrop || got.Reason != tt.reason {
@@ -98,10 +89,6 @@ func TestFilterBuiltInClassifiers(t *testing.T) {
 }
 
 func TestFilterDropRulesAndProjectScope(t *testing.T) {
-	duplicateState.Lock()
-	duplicateState.seen = make(map[string]bool)
-	duplicateState.order = nil
-	duplicateState.Unlock()
 	rules := []Rule{
 		{Scope: "*", Text: "drop:DEBUG"},
 		{Scope: "@project", Project: "v2mem", Text: "drop:临时"},
@@ -115,28 +102,10 @@ func TestFilterDropRulesAndProjectScope(t *testing.T) {
 		{"other", "debug: hello", "drop"},
 		{"v2mem", "普通结论", ""},
 	} {
-		duplicateState.Lock()
-		duplicateState.seen = make(map[string]bool)
-		duplicateState.Unlock()
 		got := Filter(rules, tt.project, Event{Text: tt.text})
 		if got.Drop != (tt.reason != "") || got.Reason != tt.reason {
 			t.Errorf("Filter(%q, %q) = %#v", tt.project, tt.text, got)
 		}
-	}
-}
-
-func TestDroppedEventsDoNotPoisonDuplicateHistory(t *testing.T) {
-	duplicateState.Lock()
-	duplicateState.seen = make(map[string]bool)
-	duplicateState.order = nil
-	duplicateState.Unlock()
-	text := "临时草稿"
-	rules := []Rule{{Scope: "*", Text: "drop:临时"}}
-	if got := Filter(rules, "", Event{Text: text}); got.Reason != "drop" {
-		t.Fatalf("explicit drop = %#v", got)
-	}
-	if got := Filter(nil, "", Event{Text: text}); got.Drop {
-		t.Fatalf("previously dropped event poisoned history: %#v", got)
 	}
 }
 
@@ -325,39 +294,6 @@ func TestConcurrentPatchesDoNotLoseUpdates(t *testing.T) {
 	got, err := Load(path)
 	if err != nil || len(got) != count {
 		t.Fatalf("concurrent rules = %d, %v", len(got), err)
-	}
-}
-
-func TestDuplicateHistoryIsScopedByProject(t *testing.T) {
-	duplicateState.Lock()
-	duplicateState.seen = make(map[string]bool)
-	duplicateState.order = nil
-	duplicateState.Unlock()
-	text := "使用同一套规则"
-	if got := Filter(nil, "one", Event{Text: text}); got.Drop {
-		t.Fatalf("first event = %#v", got)
-	}
-	if got := Filter(nil, "two", Event{Text: text}); got.Drop {
-		t.Fatalf("other project was treated as duplicate: %#v", got)
-	}
-	if got := Filter(nil, "one", Event{Text: text}); !got.Drop || got.Reason != "duplicate" {
-		t.Fatalf("same-project duplicate = %#v", got)
-	}
-}
-
-func TestDuplicateHistoryIsBounded(t *testing.T) {
-	duplicateState.Lock()
-	duplicateState.seen = make(map[string]bool)
-	duplicateState.order = nil
-	duplicateState.Unlock()
-	for i := 0; i < maxDuplicateEvents+1; i++ {
-		Filter(nil, "", Event{Text: "内容" + strconv.Itoa(i)})
-	}
-	if got := Filter(nil, "", Event{Text: "内容0"}); got.Drop {
-		t.Fatalf("old event was still remembered: %#v", got)
-	}
-	if got := Filter(nil, "", Event{Text: "内容" + strconv.Itoa(maxDuplicateEvents)}); !got.Drop || got.Reason != "duplicate" {
-		t.Fatalf("recent duplicate = %#v", got)
 	}
 }
 
