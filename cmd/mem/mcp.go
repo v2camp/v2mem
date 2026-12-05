@@ -136,6 +136,14 @@ var mcpTools = []mcpTool{
 		},
 	},
 	{
+		Name:        "status",
+		Description: "只读。返回面板四项状态：今日/窗口沉淀数、有效命中、淘汰数，以及索引与模型、同步可用状态。",
+		Schema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
 		Name:        "closeout",
 		Description: "只写。任务收尾时提交本次任务总结，写入 pending 候选，不直接写正式记忆。summary 必填；project 默认取当前工程；source 默认 closeout。",
 		Schema: map[string]any{
@@ -299,6 +307,8 @@ func (s *mcpServer) callTool(id any, name string, args map[string]any) map[strin
 		return s.toolRecall(id, args)
 	case "closeout":
 		return s.toolCloseout(id, args)
+	case "status":
+		return s.toolStatus(id)
 	case "review_ls":
 		return s.toolReviewLS(id, args)
 	case "review_withdraw":
@@ -311,6 +321,14 @@ func (s *mcpServer) callTool(id any, name string, args map[string]any) map[strin
 }
 
 // ---------- 工具实现 ----------
+
+func (s *mcpServer) toolStatus(id any) map[string]any {
+	status, err := StatusSnapshot()
+	if err != nil {
+		return mcpError(id, -32603, "status 失败: "+err.Error())
+	}
+	return toolResult(id, status, false)
+}
 
 func (s *mcpServer) toolCloseout(id any, args map[string]any) map[string]any {
 	summary := argString(args, "summary")

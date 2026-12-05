@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"os"
 	"strings"
 	"time"
 
@@ -68,6 +69,9 @@ func ShouldTrigger(pendingCount int, oldest, now time.Time, cfg Config) bool {
 
 func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 	var report Report
+	if os.Getenv("MEM_NO_AUTOMATION") == "1" {
+		return report, nil
+	}
 	if strings.TrimSpace(input.PendingPath) == "" {
 		return report, errors.New("pending path is required")
 	}

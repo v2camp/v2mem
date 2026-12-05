@@ -149,6 +149,9 @@ func injectNewContext(paths newHookPaths, project, query string, maxChars int) (
 }
 
 func captureNewObservation(paths newHookPaths, in hookInput, event harness.Event, project string) error {
+	if automationDisabled() {
+		return nil
+	}
 	text, kind := newObservationText(in, event)
 	if strings.TrimSpace(text) == "" {
 		return nil

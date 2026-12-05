@@ -89,17 +89,17 @@ func TestMCPToolsList(t *testing.T) {
 			t.Errorf("工具 %v 缺 inputSchema", tl["name"])
 		}
 	}
-	// §12.3 目标面：读写核心 5 件 + closeout + review_ls / review_withdraw / maintain_wake。
+	// §12.3 目标面：读写核心 5 件 + closeout/status + review_ls / review_withdraw / maintain_wake。
 	for _, want := range []string{
-		"search", "add", "ls", "touch", "recall_context", "closeout",
+		"search", "add", "ls", "touch", "recall_context", "closeout", "status",
 		"review_ls", "review_withdraw", "maintain_wake",
 	} {
 		if !names[want] {
 			t.Errorf("工具清单缺 %s，got %v", want, names)
 		}
 	}
-	if len(names) != 9 {
-		t.Fatalf("工具面应为 9，got %v", names)
+	if len(names) != 10 {
+		t.Fatalf("工具面应为 10，got %v", names)
 	}
 	// §12.3 收编：candidates_ls / accept / reject 被复核视图取代；distill 仍不进工具面。
 	for _, banned := range []string{"distill", "candidates_ls", "accept", "reject"} {
