@@ -27,6 +27,7 @@ github.com/v2camp/v2mem/internal/recall	93	96
 github.com/v2camp/v2mem/internal/memory	92	95
 github.com/v2camp/v2mem/internal/index	90	95
 github.com/v2camp/v2mem/internal/rules	90	95
+github.com/v2camp/v2mem/internal/pipeline	88	92
 github.com/v2camp/v2mem/internal/store	82	88
 github.com/v2camp/v2mem/internal/commit	97	98
 github.com/v2camp/v2mem/internal/evidence	81	85
