@@ -24,7 +24,7 @@ func cmdMigrate(args []string) error {
 	}
 	defaultRoot := filepath.Join(home, ".v2mem")
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	dbPath := fs.String("db", filepath.Join(defaultRoot, "store", "store.db"), "旧 SQLite 数据库路径")
+	dbPath := fs.String("db", filepath.Join(defaultRoot, "mem.db"), "旧 SQLite 数据库路径")
 	storeDir := fs.String("store", filepath.Join(defaultRoot, "store"), "Canonical Markdown 存储目录")
 	indexPath := fs.String("index", filepath.Join(defaultRoot, "index", "mem.db"), "重建的 SQLite 索引路径")
 	modelPath := fs.String("model-config", distill.DefaultModelConfigPath(), "模型配置路径（用于拆分超长记忆）")

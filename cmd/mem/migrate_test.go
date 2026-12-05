@@ -82,7 +82,7 @@ func TestMigrateCommandDefaultsSplitAndRebuildIndex(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".v2mem", "model.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dbPath := filepath.Join(home, ".v2mem", "store", "store.db")
+	dbPath := filepath.Join(home, ".v2mem", "mem.db")
 	makeMigrateLegacyDB(t, dbPath)
 	indexPath := filepath.Join(home, ".v2mem", "index", "mem.db")
 	if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
@@ -132,7 +132,7 @@ func TestMigrateCommandDefaultsSplitAndRebuildIndex(t *testing.T) {
 func TestMigrateCommandDryRunDoesNotCallModelOrWrite(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	dbPath := filepath.Join(home, ".v2mem", "store", "store.db")
+	dbPath := filepath.Join(home, ".v2mem", "mem.db")
 	makeMigrateLegacyDB(t, dbPath)
 	// An invalid model config proves dry-run never initializes the model.
 	if err := os.WriteFile(filepath.Join(home, ".v2mem", "model.json"), []byte(`{"mode":"bad"}`), 0o600); err != nil {
@@ -212,7 +212,7 @@ func TestMigrateCommandUsesModelAndReportsUnsplittableWhenUnavailable(t *testing
 	if err := os.WriteFile(filepath.Join(home, ".v2mem", "model.json"), []byte(`{"mode":"off"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dbPath := filepath.Join(home, ".v2mem", "store", "store.db")
+	dbPath := filepath.Join(home, ".v2mem", "mem.db")
 	makeMigrateLegacyDB(t, dbPath)
 	out, err := captureStdout(t, func() error { return cmdMigrate([]string{"--json"}) })
 	if err != nil {

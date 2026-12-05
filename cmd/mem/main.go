@@ -85,7 +85,7 @@ add 选项:
   --ttl <dur>      硬过期，如 720h（默认不过期）
 
 migrate 选项:
-  --db <path>          旧库路径（默认 ~/.v2mem/store/store.db）
+  --db <path>          旧库路径（默认 ~/.v2mem/mem.db）
   --store <dir>        Markdown 存储目录（默认 ~/.v2mem/store）
   --index <path>       重建索引路径（默认 ~/.v2mem/index/mem.db）
   --model-config <p>   模型配置（默认 ~/.v2mem/model.json）

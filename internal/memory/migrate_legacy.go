@@ -93,8 +93,10 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 	}
 	var patch Patch
 	var newEvictions []EvictionRecord
+	now := time.Now().Unix()
 	for _, row := range rows {
-		if row.Superseded.Valid && row.Superseded.String != "" {
+		if (row.Superseded.Valid && row.Superseded.String != "") ||
+			(row.ExpiresAt.Valid && row.ExpiresAt.Int64 <= now) || row.ReviewState == "withdrawn" {
 			report.Skipped++
 			continue
 		}
@@ -204,6 +206,8 @@ type legacyMemory struct {
 	ID, Project, Content string
 	CreatedAt            int64
 	Superseded           sql.NullString
+	ExpiresAt            sql.NullInt64
+	ReviewState          string
 }
 
 func readLegacyMemories(path string) ([]legacyMemory, error) {
@@ -228,8 +232,16 @@ func readLegacyMemories(path string) ([]legacyMemory, error) {
 	if _, err := db.Exec(`PRAGMA query_only=ON`); err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT id, content, COALESCE(project, ''), created_at, superseded_by
-		FROM memories ORDER BY created_at, id`)
+	hasReviewState, err := legacyHasColumn(db, "review_state")
+	if err != nil {
+		return nil, err
+	}
+	reviewStateExpr := "''"
+	if hasReviewState {
+		reviewStateExpr = "COALESCE(review_state, '')"
+	}
+	rows, err := db.Query(`SELECT id, content, COALESCE(project, ''), created_at, superseded_by, expires_at, ` +
+		reviewStateExpr + ` FROM memories ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("read legacy memories: %w", err)
 	}
@@ -237,12 +249,33 @@ func readLegacyMemories(path string) ([]legacyMemory, error) {
 	var result []legacyMemory
 	for rows.Next() {
 		var row legacyMemory
-		if err := rows.Scan(&row.ID, &row.Content, &row.Project, &row.CreatedAt, &row.Superseded); err != nil {
+		if err := rows.Scan(&row.ID, &row.Content, &row.Project, &row.CreatedAt, &row.Superseded, &row.ExpiresAt, &row.ReviewState); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+func legacyHasColumn(db *sql.DB, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(memories)`)
+	if err != nil {
+		return false, fmt.Errorf("inspect legacy memories columns: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return false, fmt.Errorf("scan legacy memories columns: %w", err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func backupLegacyDB(path string) (string, error) {

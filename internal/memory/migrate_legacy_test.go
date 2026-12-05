@@ -18,6 +18,8 @@ type legacyRow struct {
 	id, project, content string
 	created              int64
 	superseded           string
+	expiresAt            *int64
+	reviewState          string
 }
 
 func makeLegacyDB(t *testing.T, rows []legacyRow) string {
@@ -34,7 +36,8 @@ func makeLegacyDB(t *testing.T, rows []legacyRow) string {
 		last_seen_at INTEGER NOT NULL, expires_at INTEGER, superseded_by TEXT,
 		origin_device TEXT NOT NULL, origin_tool TEXT NOT NULL DEFAULT '',
 		source TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT '',
-		provenance TEXT, access_count INTEGER NOT NULL DEFAULT 0
+		provenance TEXT, access_count INTEGER NOT NULL DEFAULT 0,
+		review_state TEXT NOT NULL DEFAULT ''
 	);
 	CREATE TABLE observations (id TEXT PRIMARY KEY, content TEXT);
 	CREATE TABLE candidates (id TEXT PRIMARY KEY, content TEXT);
@@ -44,10 +47,14 @@ func makeLegacyDB(t *testing.T, rows []legacyRow) string {
 		t.Fatal(err)
 	}
 	for _, row := range rows {
+		var expiresAt any
+		if row.expiresAt != nil {
+			expiresAt = *row.expiresAt
+		}
 		_, err = db.Exec(`INSERT INTO memories
-			(id, content, project, created_at, updated_at, last_seen_at, superseded_by, origin_device)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'test')`, row.id, row.content, row.project,
-			row.created, row.created, row.created, row.superseded)
+			(id, content, project, created_at, updated_at, last_seen_at, superseded_by, origin_device, expires_at, review_state)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'test', ?, ?)`, row.id, row.content, row.project,
+			row.created, row.created, row.created, row.superseded, expiresAt, row.reviewState)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,6 +106,61 @@ func TestMigrateLegacyReadsOnlyMemoriesAndLeavesSourceUnchanged(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(store, "pending.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("migration must not copy pending: %v", err)
+	}
+}
+
+func TestMigrateLegacySkipsExpiredAndWithdrawnRows(t *testing.T) {
+	past := time.Now().Add(-time.Hour).Unix()
+	future := time.Now().Add(time.Hour).Unix()
+	dbPath := makeLegacyDB(t, []legacyRow{
+		{id: "active", project: "alpha", content: "有效记忆", created: 1700000000},
+		{id: "expired", project: "alpha", content: "已过期记忆", created: 1700000000, expiresAt: &past},
+		{id: "future", project: "alpha", content: "未过期记忆", created: 1700000000, expiresAt: &future},
+		{id: "withdrawn", project: "alpha", content: "已撤回记忆", created: 1700000000, reviewState: "withdrawn"},
+		{id: "superseded", project: "alpha", content: "已归并记忆", created: 1700000000, superseded: "active"},
+	})
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SourceRows != 5 || report.Migrated != 2 || report.Skipped != 3 {
+		t.Fatalf("expired/withdrawn rows resurrected: %+v", report)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range doc.Entries {
+		if entry.Content == "已过期记忆" || entry.Content == "已撤回记忆" || entry.Content == "已归并记忆" {
+			t.Fatalf("inactive legacy row migrated: %+v", entry)
+		}
+	}
+}
+
+func TestMigrateLegacySupportsSchemaWithoutReviewState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE memories (
+		id TEXT PRIMARY KEY, content TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL, expires_at INTEGER, superseded_by TEXT
+	);
+	INSERT INTO memories VALUES ('active', '旧版有效记忆', 'alpha', 1700000000, NULL, NULL);
+	INSERT INTO memories VALUES ('expired', '旧版过期记忆', 'alpha', 1700000000, 1, NULL);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	report, err := MigrateLegacy(path, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Skipped != 1 {
+		t.Fatalf("legacy schema without review_state not supported: %+v", report)
 	}
 }
 
