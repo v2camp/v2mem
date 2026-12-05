@@ -174,8 +174,15 @@ func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	c.register(fs)
 	auditFile := fs.String("audit-file", "", "审计日志路径（默认 ~/.v2mem/audit.jsonl；- 关闭）")
+	pipeline := fs.String("pipeline", "legacy", "legacy|new；new 暴露唯一 mem 工具")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *pipeline == "new" {
+		return serveNewMCP(os.Stdin, os.Stdout)
+	}
+	if *pipeline != "legacy" {
+		return fmt.Errorf("未知 --pipeline %q（可选 legacy|new）", *pipeline)
 	}
 
 	st, err := store.Open(c.db)
