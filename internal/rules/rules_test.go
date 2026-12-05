@@ -74,6 +74,9 @@ func TestFilterBuiltInClassifiers(t *testing.T) {
 		{"ordinary rule text not guessed", "", "不要记录进度汇报", ""},
 		{"substantive", "", "数据库必须支持中文检索", ""},
 		{"completion conclusion", "", "完成迁移后必须重建索引", ""},
+		{"durable test prerequisite", "", "运行测试前必须设置环境变量", ""},
+		{"durable english rule", "", "Running the database requires migrations", ""},
+		{"english process kind", "process", "Running the database requires migrations", "process"},
 	}
 	rules := []Rule{{Scope: "*", Text: "不要记录进度汇报"}}
 	for _, tt := range tests {
@@ -341,6 +344,25 @@ func TestInstallRejectsInvalidBundledRulesAndLockFailure(t *testing.T) {
 	parent := fixture(t, "not a directory")
 	if _, err := Install(filepath.Join(parent, "rules.md")); err == nil {
 		t.Fatal("Install with file as parent succeeded")
+	}
+}
+
+func TestInstallWithRejectsDuplicateBundledRules(t *testing.T) {
+	rule := Rule{Scope: "*", Text: "重复内置规则"}
+	bundled := []Rule{rule, rule}
+	path := filepath.Join(t.TempDir(), "rules.md")
+	if _, err := InstallWith(path, bundled); err == nil {
+		t.Fatal("duplicate bundled rules accepted")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("failed install created rules file: %v", err)
+	}
+	existing := fixture(t, "# v2mem-rules: 3\n* 用户规则\n")
+	if _, err := InstallWith(existing, bundled); err == nil {
+		t.Fatal("duplicate bundled rules accepted for existing file")
+	}
+	if data, _ := os.ReadFile(existing); string(data) != "# v2mem-rules: 3\n* 用户规则\n" {
+		t.Fatal("failed install changed existing file")
 	}
 }
 

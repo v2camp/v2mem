@@ -66,7 +66,7 @@ type UpgradeReport struct {
 
 var (
 	projectPattern = regexp.MustCompile(`^[^\s@]+$`)
-	processPattern = regexp.MustCompile(`(?i)^(tool call|tool result|progress:|正在(运行|执行|检查|读取|写入|分析|验证|处理|构建|编译|安装)|开始(运行|执行|检查|读取|写入|分析|验证|处理|构建|编译|安装)|(完成|执行|运行|检查|读取|写入|分析|验证|处理)(测试|工具|命令|文件|检索|搜索|构建|编译|安装|脚本|代码|补丁|索引|数据库)|running|starting|finished|executing|checking|reading|writing|analyzing)`)
+	processPattern = regexp.MustCompile(`(?i)^(tool call(:.*)?|tool result(:.*)?|progress:.*|正在(运行|执行|检查|读取|写入|分析|验证|处理|构建|编译|安装)(测试|工具|命令|文件|检索|搜索|构建|编译|安装|脚本|代码|补丁|索引|数据库)?|开始(运行|执行|检查|读取|写入|分析|验证|处理|构建|编译|安装)(测试|工具|命令|文件|检索|搜索|构建|编译|安装|脚本|代码|补丁|索引|数据库)?|(完成|执行|运行|检查|读取|写入|分析|验证|处理)(测试|工具|命令|文件|检索|搜索|构建|编译|安装|脚本|代码|补丁|索引|数据库))[。.!！]?$`)
 	secretPattern  = regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key|密码|密钥|令牌)\s*[:：=]`)
 )
 
@@ -178,10 +178,8 @@ func Install(path string) (UpgradeReport, error) {
 
 // InstallWith is Install with an explicit set of bundled rules.
 func InstallWith(path string, bundled []Rule) (UpgradeReport, error) {
-	for _, rule := range bundled {
-		if err := validateRule(rule); err != nil {
-			return UpgradeReport{}, fmt.Errorf("invalid bundled rule: %w", err)
-		}
+	if err := validateRules(bundled); err != nil {
+		return UpgradeReport{}, fmt.Errorf("invalid bundled rules: %w", err)
 	}
 	unlock, err := lockDocument(path)
 	if err != nil {
