@@ -153,6 +153,20 @@ func captureNewObservation(paths newHookPaths, in hookInput, event harness.Event
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
+	source := string(event)
+	if event == harness.EventStop || event == harness.EventSessionEnd {
+		if detectCloseout(text) {
+			text = stripCloseoutMarker(text)
+			source = "closeout"
+		}
+	}
+	return captureText(paths, in, event, project, text, kind, source)
+}
+
+func captureText(paths newHookPaths, in hookInput, event harness.Event, project, text, kind, source string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
 	loaded, err := rules.Load(paths.RulesPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		loaded = nil
@@ -173,12 +187,17 @@ func captureNewObservation(paths newHookPaths, in hookInput, event harness.Event
 	}
 	candidate := memory.Candidate{
 		ID: candidateID(in, event, project, text), Content: text, Project: project,
-		Source: string(event), CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Source: source, CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := memory.AppendPending(paths.PendingPath, candidate); err != nil {
 		return err
 	}
 	return memory.AppendMetric(paths.MetricsDir, day, memory.Metric{Captured: 1, Pending: 1})
+}
+
+func stripCloseoutMarker(text string) string {
+	text = strings.ReplaceAll(text, "V2MEM_REFLECT", "")
+	return strings.TrimSpace(text)
 }
 
 func newObservationText(in hookInput, event harness.Event) (string, string) {

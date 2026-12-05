@@ -136,6 +136,20 @@ var mcpTools = []mcpTool{
 		},
 	},
 	{
+		Name:        "closeout",
+		Description: "只写。任务收尾时提交本次任务总结，写入 pending 候选，不直接写正式记忆。summary 必填；project 默认取当前工程；source 默认 closeout。",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"summary": map[string]any{"type": "string", "description": "任务收尾总结（必填）"},
+				"project": map[string]any{"type": "string", "description": "工程标记，默认当前 git 仓库名"},
+				"session": map[string]any{"type": "string", "description": "会话 id（可选）"},
+				"source":  map[string]any{"type": "string", "description": "候选来源，默认 closeout"},
+			},
+			"required": []string{"summary"},
+		},
+	},
+	{
 		Name:        "maintain_wake",
 		Description: "无钩子 Harness 的兜底：唤醒一次 mem maintain（最老优先连续追账，幂等）。以短命子进程运行，不阻塞本次调用；无待处理窗口时自然 skipped。",
 		Schema: map[string]any{
@@ -283,6 +297,8 @@ func (s *mcpServer) callTool(id any, name string, args map[string]any) map[strin
 		return s.toolTouch(id, args)
 	case "recall_context":
 		return s.toolRecall(id, args)
+	case "closeout":
+		return s.toolCloseout(id, args)
 	case "review_ls":
 		return s.toolReviewLS(id, args)
 	case "review_withdraw":
@@ -295,6 +311,21 @@ func (s *mcpServer) callTool(id any, name string, args map[string]any) map[strin
 }
 
 // ---------- 工具实现 ----------
+
+func (s *mcpServer) toolCloseout(id any, args map[string]any) map[string]any {
+	summary := argString(args, "summary")
+	if strings.TrimSpace(summary) == "" {
+		return mcpError(id, -32602, "closeout 需要非空的 summary")
+	}
+	project := argString(args, "project")
+	if project == "" {
+		project = detectProject()
+	}
+	if err := queueCloseout(summary, project, argString(args, "session"), argString(args, "source")); err != nil {
+		return mcpError(id, -32603, "closeout 失败: "+err.Error())
+	}
+	return toolResult(id, map[string]any{"queued": true, "project": project}, false)
+}
 
 func (s *mcpServer) toolSearch(id any, args map[string]any) map[string]any {
 	q := argString(args, "query")

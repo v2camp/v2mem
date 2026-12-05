@@ -65,9 +65,9 @@ func TestKnownSubcommandsExcludesRemovedCommands(t *testing.T) {
 		t.Error("knownSubcommands 缺少 migrate")
 	}
 	// 37 → 34：基线 b2cc2b9 的清单是 37 条（设计文档里的「33」早于 setup/review 等新增）。
-	// 34 → 35：新增 repair；Task 5 新增 migrate 后为 36 条。
-	if len(knownSubcommands) != 36 {
-		t.Fatalf("命令面应为 36 条，got %d", len(knownSubcommands))
+	// 34 → 35：新增 repair；Task 5 新增 migrate 后为 36 条；Task 8 新增 closeout 后为 37 条。
+	if len(knownSubcommands) != 37 {
+		t.Fatalf("命令面应为 37 条，got %d", len(knownSubcommands))
 	}
 }
 

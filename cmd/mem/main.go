@@ -44,6 +44,7 @@ const usageText = `v2mem (mem) — 个人 Agent 记忆系统
   mem import <路径.jsonl>          按 (content_hash, project) 归并进本地库
   mem import-transcript [选项]     从 Claude 会话 JSONL 回填观测（默认不写 memories）
   mem migrate [选项]               一次性迁移旧 SQLite memories 到 memory.md（只读旧库并备份）
+  mem closeout [--summary ...]     记录一次任务收尾候选（供批量提炼）
   mem distill [选项]                从证据 Bundle 抽出候选（--proposal 或 --bundle；不写 memories）
                                     --quarantined/--requeue/--gaps 为运维出口，需单独使用
   mem judge [选项]                  准入判定：只记 verdict，不改状态（影子期）
@@ -164,7 +165,7 @@ var knownSubcommands = []string{
 	"add", "search", "asset", "ls", "stats", "touch", "show", "feedback", "forget", "notes", "lexicon",
 	"gc", "consolidate", "maintain", "export", "import", "import-transcript", "sync", "hook", "harness",
 	"init", "uninstall", "ingest", "budget", "audit", "eval", "mcp", "help",
-	"distill", "accept", "reject", "judge", "setup", "migrate",
+	"distill", "accept", "reject", "judge", "setup", "migrate", "closeout",
 	"review", "repair",
 }
 
@@ -262,6 +263,8 @@ func dispatch(args []string) error {
 		err = cmdImportTranscript(args[1:])
 	case "migrate":
 		err = cmdMigrate(args[1:])
+	case "closeout":
+		err = cmdCloseout(args[1:])
 	case "distill":
 		err = cmdDistill(args[1:])
 	case "judge":
