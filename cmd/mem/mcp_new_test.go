@@ -103,6 +103,31 @@ func TestNewMCPRulesProposeAndApply(t *testing.T) {
 	}
 }
 
+func TestNewMCPReplayUsesSelectedSamples(t *testing.T) {
+	paths := setupNewHookHome(t)
+	request := `{"add":[{"scope":"*","text":"drop:临时路径"}]}`
+	current, err := rules.Load(paths.RulesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := rules.ProposePatch(current, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.ApplyPatch(paths.RulesPath, patch); err != nil {
+		t.Fatal(err)
+	}
+	samples := []any{
+		map[string]any{"id": "p1", "text": "持久结论", "should_keep": true},
+		map[string]any{"id": "n1", "text": "临时路径", "should_keep": false},
+		map[string]any{"id": "p2", "text": "临时路径", "should_keep": true},
+	}
+	out := mcpToolJSON(t, mcpNewCall(10, "replay", map[string]any{"samples": samples}))
+	if !strings.Contains(out, `"rescued":["p1"]`) || !strings.Contains(out, `"false_rejects":["p2"]`) {
+		t.Fatalf("replay report: %s", out)
+	}
+}
+
 func TestNewMCPRejectsUnknownActionAndBadTool(t *testing.T) {
 	resp := mcpNewCall(8, "bogus", nil)
 	if resp["error"] == nil {

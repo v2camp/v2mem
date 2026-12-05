@@ -108,7 +108,7 @@ func newMCPCall(id any, args map[string]any) map[string]any {
 		}
 		return toolResult(id, s, false)
 	case "replay":
-		return mcpError(id, -32601, "replay 将在规则回放任务中启用")
+		return newMCPActionReplay(id, input)
 	case "memory_apply":
 		return mcpError(id, -32601, "memory_apply 将在记忆补丁任务中启用")
 	default:
@@ -202,6 +202,43 @@ func newMCPActionRulesApply(id any, input map[string]any) map[string]any {
 		return mcpError(id, -32603, "rules_apply 失败: "+err.Error())
 	}
 	return toolResult(id, map[string]any{"applied": true}, false)
+}
+
+func newMCPActionReplay(id any, input map[string]any) map[string]any {
+	raw, _ := input["samples"].([]any)
+	if len(raw) == 0 {
+		return mcpError(id, -32602, "replay 需要非空的 samples")
+	}
+	samples := make([]rules.Sample, 0, len(raw))
+	for i, item := range raw {
+		m, _ := item.(map[string]any)
+		sample, err := mcpSample(m)
+		if err != nil {
+			return mcpError(id, -32602, fmt.Sprintf("samples[%d]: %v", i, err))
+		}
+		samples = append(samples, sample)
+	}
+	paths := defaultNewHookPaths()
+	loaded, err := rules.Load(paths.RulesPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		loaded = nil
+	} else if err != nil {
+		return mcpError(id, -32603, "replay 失败: "+err.Error())
+	}
+	return toolResult(id, rules.Replay(loaded, samples), false)
+}
+
+func mcpSample(m map[string]any) (rules.Sample, error) {
+	id, _ := m["id"].(string)
+	text, _ := m["text"].(string)
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(text) == "" {
+		return rules.Sample{}, errors.New("id and text are required")
+	}
+	keep, ok := m["should_keep"].(bool)
+	if !ok {
+		return rules.Sample{}, errors.New("should_keep must be boolean")
+	}
+	return rules.Sample{ID: id, Text: text, ShouldKeep: keep}, nil
 }
 
 func newMCPActionCloseout(id any, input map[string]any) map[string]any {
