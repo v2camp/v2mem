@@ -9,24 +9,9 @@ build:
 install:
 	CGO_ENABLED=0 go install $(PKG)
 
-# test 含逐跳验收：G1–G13 动线检查失败会让 make test 非零（design-eval-flows §3.1）。
-test: fmt-check test-watch test-flow
+# test = 格式门禁 + 全量单元/集成测试。端到端与评测是独立门禁。
+test: fmt-check
 	CGO_ENABLED=0 go test ./...
-
-# 逐跳验收单独可跑：临时库真实写入路径 + eval flow 只读断言。
-test-flow:
-	CGO_ENABLED=0 go test -count=1 ./test/flow
-
-# 故障注入套件：F1–F12 × hook/gc/distill/maintain（真实二进制 + 临时 HOME + SIGKILL/只读目录）。
-# 独立门禁，不进默认 test：用例故意杀进程、等 SQLITE_BUSY，跑得慢且依赖 unix。
-test-faults:
-	CGO_ENABLED=0 go test -tags=faults -count=1 -timeout 300s ./test/faults
-
-# 大库性能基准（S14）：8 场景 × 合成大库（临时目录，测完即删）。
-# 可选跑，不挂进 test：CI 不做性能断言；数字口径与基线对比见
-# docs/design-storage-layering.md §9。
-perf:
-	CGO_ENABLED=0 go test -tags=perf ./test/perf -count=1 -v
 
 # 格式门禁：任一 .go 未 gofmt 即非零退出。挂在 test 前，避免格式漂移脱离门禁
 # 漂进 main（2026-11-14 巡检发现 16 个文件尾换行缺失）。
@@ -48,12 +33,6 @@ verify-install:
 # 安装校验的回归：临时 HOME + mem stub，不触碰真实配置与库。
 test-verify-install:
 	@bash scripts/test-verify-install.sh
-
-# 巡检判据回归：临时 V2MEM_DIR + mem stub，不触碰 ~/.v2mem。
-# 第二项守「改判据必须同步改两处」（ID 集合 + R8 阈值）。
-test-watch:
-	bash scripts/test-watch-v2mem.sh
-	bash scripts/test-watch-sync.sh
 
 # 端到端测试（黑盒）：跑真实二进制，覆盖 安装→初始化→使用→维护→优化→评测→卸载 全生命周期动线。
 # 独立于 go test ./...（e2e 目录带 build tag，默认构建不参与覆盖统计）。
@@ -84,12 +63,6 @@ cover-update:
 # 不读个人 mem.db。不达标 → 脚本打印 RED 并返回非零。只判据，不推导版本。
 eval-gate:
 	@./scripts/release-eval.sh --gate-only
-
-# 钩子注入路径的 ON/OFF 评测：检索已找到的东西会不会在注入阶段丢掉（gate/去重/预算）。
-# 预算不足时按条裁剪并向后补位，而不是整块弃答 —— 这是被测的行为，不是假设。
-# 不读个人库，夹具在 eval/sandbox。与 eval-gate 相互独立（门槛键也不同）。
-eval-hook-ab:
-	@./scripts/eval-hook-ab.sh
 
 # 预演：只打印下一个将推导出的版本号（不打 tag、不跑 eval）。
 release-dry:
@@ -128,12 +101,11 @@ build-win:
 # 且向量还需要 embedding 来源；建议先做零包体成本的 M5b-0（复用已有 MinHash 签名）。
 
 smoke: build
-	@DB=/tmp/v2mem-smoke.db; rm -f "$$DB" "$$DB-wal" "$$DB-shm"; \
-	./bin/$(BIN) add    --db "$$DB" --kind decision "记忆库数据必须放在 ~/.v2mem"; \
-	./bin/$(BIN) search --db "$$DB" "记忆库"; \
-	./bin/$(BIN) stats  --db "$$DB"
+	@H="$$(mktemp -d)"; HOME="$$H" ./bin/$(BIN) status; \
+	HOME="$$H" ./bin/$(BIN) harness --json >/dev/null; \
+	rm -rf "$$H"
 
 clean:
 	rm -rf bin
 
-.PHONY: build install test test-flow test-faults perf test-install test-verify-install verify-install test-watch cover cover-gate cover-update build-linux build-win release-assets smoke clean eval-gate eval-hook-ab release-dry release
+.PHONY: build install test test-install test-verify-install verify-install test-fmt cover cover-gate cover-update build-linux build-win release-assets smoke clean eval-gate release-dry release

@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 不照搬 agent-memory 的 54 tools / iii
 
 > 关联：[`VALUE.md`](./VALUE.md) 红线、[`design-write-governance.md`](./design-write-governance.md) 三态。

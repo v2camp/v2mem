@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 准入判定（`mem judge`）
 
 > 目标：把「候选积压」从人工按钮变成自动判定，同时不让未经矩阵校验的推测直接改主库。

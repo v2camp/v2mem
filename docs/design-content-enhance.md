@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 已入库记忆的正文提炼（design-content-enhance）
 
 > **定位**：回答「已入库的『无来源 / 过程叙述』记忆怎么变成可执行规则、凭什么可回滚」。

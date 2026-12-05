@@ -1,3 +1,6 @@
+> **历史文档**：本契约属于 v2mem 0.1 的 SQLite 存储分层方案，相关代码已在 0.2 删除。
+> 当前实现见 [docs/DESIGN.md](../docs/DESIGN.md)。
+
 # 存储分层契约（P0）
 
 > 来源：[`docs/design-storage-layering.md`](../docs/design-storage-layering.md) §5；判据权威 [`docs/VALUE.md`](../docs/VALUE.md)。

@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 存储分层：运转逻辑留库，知识内容外置
 
 > 状态：**P0 已落地；§8-2 于 2026-11-24 重开**（`summary` / `summary_idx` 一律外置，P1 验收口径按实测重写）。生产读侧与存量数据仍未改。
