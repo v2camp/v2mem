@@ -85,6 +85,7 @@ func cmdHook(args []string) error {
 	dedupWindow := fs.Int("dedup-window", defaultDedupWindowSec,
 		"重复触发抑制窗口（秒）。同一事件被多处配置并行触发时只注入一次；0 关闭")
 	noScrub := fs.Bool("no-scrub", false, "关闭密钥打码（仅本地调试；默认打码观测摘要与审计 query）")
+	pipeline := fs.String("pipeline", "legacy", "legacy|new；new 使用文件真理源管线")
 
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, "v2mem hook: 参数解析失败，已静默放过:", err)
@@ -111,6 +112,20 @@ func cmdHook(args []string) error {
 	project, dir := hookProject(*harnessFlag, in)
 	if dir != "" {
 		fmt.Fprintf(os.Stderr, "v2mem hook: event=%s project=%q dir=%s\n", event, project, dir)
+	}
+
+	if *pipeline == "new" {
+		out, err := handleNewHook(in, event, project, *maxChars)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "v2mem hook: 新管线失败，已放过:", err)
+			return nil
+		}
+		writeHookStdout(*harnessFlag, event, out)
+		return nil
+	}
+	if *pipeline != "legacy" {
+		fmt.Fprintf(os.Stderr, "v2mem hook: 未知 pipeline=%q，已放过\n", *pipeline)
+		return nil
 	}
 
 	started := time.Now()
