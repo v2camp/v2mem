@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/v2camp/v2mem/internal/memory"
-	"github.com/v2camp/v2mem/internal/recall"
 )
 
 func TestIndexTextChineseUnigramAndBigram(t *testing.T) {
@@ -123,29 +122,62 @@ func TestGateSkipped(t *testing.T) {
 	}
 }
 
-func TestQueryGateEquivalentToRecall(t *testing.T) {
-	queries := []string{
-		"", "   ？！  ", "你好", "谢谢！", "ok thanks", "你好呀", "继续", "好",
-		"天", "天气", "改下", "报错", "db", "依赖怎么管", "iCloud 同步目录能不能放数据库",
+func TestQueryGateRegression(t *testing.T) {
+	tests := []struct {
+		query  string
+		run    bool
+		reason string
+	}{
+		{"", false, GateSkipEmpty},
+		{"   ？！  ", false, GateSkipEmpty},
+		{"你好", false, GateSkipPleasantry},
+		{"谢谢！", false, GateSkipPleasantry},
+		{"ok thanks", false, GateSkipPleasantry},
+		{"你好呀", false, GateSkipPleasantry},
+		{"继续", false, GateSkipPleasantry},
+		{"好", false, GateSkipPleasantry},
+		{"天", false, GateSkipShortNoTech},
+		{"天气", false, GateSkipShortNoTech},
+		{"改下", false, GateSkipShortNoTech},
+		{"报错", true, GateRun},
+		{"db", true, GateRun},
+		{"依赖怎么管", true, GateRun},
+		{"iCloud 同步目录能不能放数据库", true, GateRun},
 	}
-	for _, query := range queries {
-		got, want := QueryGate(query), recall.QueryGate(query)
-		if got.Run != want.Run || got.Reason != want.Reason {
-			t.Errorf("QueryGate(%q) = %#v, recall = %#v", query, got, want)
+	for _, tt := range tests {
+		got := QueryGate(tt.query)
+		if got.Run != tt.run || got.Reason != tt.reason {
+			t.Errorf("QueryGate(%q) = %#v, want run=%v reason=%q", tt.query, got, tt.run, tt.reason)
 		}
 	}
 }
 
-func TestAnalyzeQueryEquivalentToRecall(t *testing.T) {
-	queries := []string{
-		"FTS5 的 read_traces 和 /api/v1 怎么建索引",
-		"临时记忆库能不能放在 iCloud 同步目录",
-		"how to use the thing", "记忆记忆", "好", "",
+func TestAnalyzeQueryFixedExpectations(t *testing.T) {
+	tests := []struct {
+		query       string
+		identifiers []string
+		terms       []string
+	}{
+		{
+			"FTS5 的 read_traces 和 /api/v1 怎么建索引",
+			[]string{"fts5", "read_traces", "api/v1"},
+			[]string{"fts5", "read_traces", "api/v1", "怎么", "么建", "建索", "索引"},
+		},
+		{
+			"临时记忆库能不能放在 iCloud 同步目录",
+			[]string{"icloud"},
+			[]string{"临时", "时记", "记忆", "忆库", "库能", "能不", "不能", "能放", "放在", "icloud", "同步", "步目", "目录"},
+		},
+		{"how to use the thing", nil, nil},
+		{"记忆记忆", nil, []string{"记忆", "忆记"}},
+		{"好", nil, nil},
+		{"", nil, nil},
+		{"123 456", nil, []string{"123", "456"}},
 	}
-	for _, query := range queries {
-		got, want := AnalyzeQuery(query), recall.AnalyzeQuery(query)
-		if !slices.Equal(got.Identifiers, want.Identifiers) || !slices.Equal(got.Terms, want.Terms) {
-			t.Errorf("AnalyzeQuery(%q) = %#v, recall = %#v", query, got, want)
+	for _, tt := range tests {
+		got := AnalyzeQuery(tt.query)
+		if !slices.Equal(got.Identifiers, tt.identifiers) || !slices.Equal(got.Terms, tt.terms) {
+			t.Errorf("AnalyzeQuery(%q) = %#v, want identifiers=%v terms=%v", tt.query, got, tt.identifiers, tt.terms)
 		}
 	}
 }

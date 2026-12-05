@@ -114,6 +114,9 @@ func Rebuild(memoryPath, indexPath string) error {
 	if indexPath == "" {
 		return errors.New("index path is empty")
 	}
+	if sameFile(memoryPath, indexPath) {
+		return errors.New("index path must differ from memory path")
+	}
 	doc, err := memory.Parse(memoryPath)
 	if err != nil {
 		return fmt.Errorf("parse memory document: %w", err)
@@ -240,6 +243,29 @@ func (idx *Index) Close() error {
 		return errors.New("index is already closed")
 	}
 	return idx.db.Close()
+}
+
+func sameFile(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil {
+		a = absA
+	}
+	if errB == nil {
+		b = absB
+	}
+	if a == b {
+		return true
+	}
+	infoA, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 func removeIndexSidecars(path string) error {

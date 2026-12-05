@@ -141,6 +141,37 @@ func TestRebuildReplacesCorruptIndex(t *testing.T) {
 	assertNoTempFiles(t, indexPath)
 }
 
+func TestRebuildRejectsMemoryAsIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.md")
+	original := []byte("# @global\n\n## 2026-12-05 · " + testID1 + "\n不能覆盖真源\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rebuild(path, path); err == nil {
+		t.Fatal("Rebuild with memory.md as index path succeeded")
+	}
+	assertMemoryFile(t, path, original)
+	assertNoTempFiles(t, path)
+}
+
+func TestRebuildRejectsIndexAliasOfMemory(t *testing.T) {
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "memory.md")
+	indexPath := filepath.Join(dir, "index.db")
+	original := []byte("# @global\n\n## 2026-12-05 · " + testID1 + "\n不能覆盖真源\n")
+	if err := os.WriteFile(memoryPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(memoryPath, indexPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := Rebuild(memoryPath, indexPath); err == nil {
+		t.Fatal("Rebuild with an index alias of memory.md succeeded")
+	}
+	assertMemoryFile(t, memoryPath, original)
+	assertNoTempFiles(t, indexPath)
+}
+
 func TestRebuildFailurePreservesExistingIndex(t *testing.T) {
 	memoryPath, indexPath := fixturePaths(t)
 	writeMemoryFile(t, memoryPath, "# @global\n\n## 2026-12-05 · "+testID1+"\n保留旧索引\n")
