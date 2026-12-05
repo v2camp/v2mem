@@ -42,6 +42,7 @@ func TestLoadRejectsInvalidDocuments(t *testing.T) {
 	bad := []string{
 		"# v2mem-rules: two\n",
 		"# v2mem-rules: 2\n",
+		"# v2mem-rules: 4\n",
 		"# v2mem-rules: 3\r\n",
 		string([]byte("# v2mem-rules: 3\n* \xff")),
 		"# v2mem-rules: 3\n@project: 规则\n",

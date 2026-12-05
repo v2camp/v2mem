@@ -97,7 +97,7 @@ func parse(data []byte) ([]Rule, error) {
 		return nil, errors.New("rules document must start with " + strconv.Quote(headerPrefix+"<version>"))
 	}
 	version, err := strconv.Atoi(strings.TrimPrefix(lines[0], headerPrefix))
-	if err != nil || version < formatVersion {
+	if err != nil || version != formatVersion {
 		return nil, fmt.Errorf("unsupported rules version %q", strings.TrimPrefix(lines[0], headerPrefix))
 	}
 	var rules []Rule
