@@ -4,11 +4,9 @@ package pipeline
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
-	"math/big"
 	"os"
 	"strings"
 	"time"
@@ -141,7 +139,7 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 			}
 			seen[key] = true
 			patch.Upsert = append(patch.Upsert, memory.Entry{
-				ID: newMemoryID(), Project: project, Date: date, Content: fact,
+				ID: mustMemoryID(), Project: project, Date: date, Content: fact,
 			})
 		}
 	}
@@ -248,23 +246,10 @@ func projectOrGlobal(project, fallback string) string {
 	return "global"
 }
 
-func newMemoryID() string {
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		// crypto/rand failure is fatal for uniqueness; use a time-seeded value
-		// only as a last-resort deterministic fallback.
-		now := time.Now().UnixNano()
-		for i := range buf {
-			buf[i] = byte(now >> (8 * (i % 8)))
-		}
+func mustMemoryID() string {
+	id, err := memory.NewID()
+	if err != nil {
+		panic(err)
 	}
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	out := make([]byte, 26)
-	value := new(big.Int).SetBytes(buf[:])
-	mod := big.NewInt(32)
-	for i := len(out) - 1; i >= 0; i-- {
-		out[i] = alphabet[value.Uint64()%32]
-		value.Div(value, mod)
-	}
-	return "mem_" + string(out)
+	return id
 }

@@ -366,3 +366,55 @@ func writeFixture(t *testing.T, content string) string {
 	}
 	return path
 }
+
+func TestNewIDCanonicalAndUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		id, err := NewID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !idPattern.MatchString(id) || seen[id] {
+			t.Fatalf("invalid or duplicate ID %q", id)
+		}
+		seen[id] = true
+	}
+}
+
+func TestWriteAtomicRejectsDirectoryAndApplyPatchRejectsBadEntry(t *testing.T) {
+	if err := WriteAtomic(t.TempDir(), Document{}); err == nil {
+		t.Fatal("directory target must fail")
+	}
+	path := filepath.Join(t.TempDir(), "memory.md")
+	if _, err := ApplyPatch(path, Patch{Upsert: []Entry{{ID: "bad", Project: "demo", Date: "2026-12-05", Content: "x"}}}); err == nil {
+		t.Fatal("invalid entry must fail")
+	}
+}
+
+func TestListEvictionRejectsCorruptJSONL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eviction.jsonl")
+	if err := os.WriteFile(path, []byte("{bad}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ListEviction(path, EvictionFilter{}); err == nil {
+		t.Fatal("corrupt eviction must fail")
+	}
+}
+
+func TestParseAllowsSingleTrailingBlankAfterLastEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.md")
+	body := "# @global\n\n## 2026-12-05 · mem_01ARZ3NDEKTSV4RRFFQ69G5FAV\n最后一条\n\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := Parse(path)
+	if err != nil || len(doc.Entries) != 1 {
+		t.Fatalf("doc=%+v err=%v", doc, err)
+	}
+}
+
+func TestApplyPatchLockFailure(t *testing.T) {
+	if _, err := ApplyPatch("/dev/null/memory.md", Patch{}); err == nil {
+		t.Fatal("unwritable lock path must fail")
+	}
+}

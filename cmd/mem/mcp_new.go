@@ -110,7 +110,11 @@ func newMCPCall(id any, args map[string]any) map[string]any {
 	case "replay":
 		return newMCPActionReplay(id, input)
 	case "memory_apply":
-		return mcpError(id, -32601, "memory_apply 将在记忆补丁任务中启用")
+		report, err := applyMemoryPatch(input)
+		if err != nil {
+			return mcpError(id, -32603, "memory_apply 失败: "+err.Error())
+		}
+		return toolResult(id, report, false)
 	default:
 		return mcpError(id, -32602, fmt.Sprintf("unknown action: %q", action))
 	}

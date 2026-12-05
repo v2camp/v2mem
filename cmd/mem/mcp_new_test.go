@@ -128,6 +128,23 @@ func TestNewMCPReplayUsesSelectedSamples(t *testing.T) {
 	}
 }
 
+func TestNewMCPMemoryApplyModifiesMemory(t *testing.T) {
+	paths, first, _ := seedMemoryApply(t)
+	out := mcpToolJSON(t, mcpNewCall(11, "memory_apply", map[string]any{
+		"modify": []any{map[string]any{"id": first, "content": "MCP 修改后的结论"}},
+	}))
+	if !strings.Contains(out, "modified") {
+		t.Fatalf("memory_apply result: %s", out)
+	}
+	doc, err := memory.Parse(paths.MemoryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Entries[0].Content != "MCP 修改后的结论" {
+		t.Fatalf("memory not modified: %+v", doc.Entries[0])
+	}
+}
+
 func TestNewMCPRejectsUnknownActionAndBadTool(t *testing.T) {
 	resp := mcpNewCall(8, "bogus", nil)
 	if resp["error"] == nil {

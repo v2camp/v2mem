@@ -2,9 +2,11 @@
 package memory
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -144,6 +146,24 @@ func parseEntry(lines []string, i *int, project string) (Entry, error) {
 		return Entry{}, fmt.Errorf("line %d: expected a blank line after entry", *i+1)
 	}
 	return entry, nil
+}
+
+// NewID returns a canonical memory ID. It uses crypto/rand and a 128-bit
+// Crockford base32 encoding, so the first digit stays ULID-safe.
+func NewID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate memory ID: %w", err)
+	}
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	out := make([]byte, 26)
+	value := new(big.Int).SetBytes(buf[:])
+	mod := big.NewInt(32)
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i] = alphabet[value.Uint64()%32]
+		value.Div(value, mod)
+	}
+	return "mem_" + string(out), nil
 }
 
 // ValidateContent rejects empty, multiline, non-UTF-8, surrounding-whitespace,
