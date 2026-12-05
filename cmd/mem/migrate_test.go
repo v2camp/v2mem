@@ -166,6 +166,41 @@ func TestMigrateCommandIsDispatched(t *testing.T) {
 	}
 }
 
+func TestMigrateCommandMalformedModelOutputEvictsOriginal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"not a JSON array"}}]}`)
+	}))
+	defer server.Close()
+	if err := os.MkdirAll(filepath.Join(home, ".v2mem"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{"mode": "api", "provider": "deepseek", "model": "deepseek-flash", "api_key": "test", "base_url": server.URL}
+	data, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(home, ".v2mem", "model.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, ".v2mem", "mem.db")
+	makeMigrateLegacyDB(t, dbPath)
+	out, err := captureStdout(t, func() error { return cmdMigrate([]string{"--json"}) })
+	if err != nil {
+		t.Fatalf("malformed model output aborted migration: %v", err)
+	}
+	var report memory.MigrationReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 1 || report.Unsplittable != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	records, err := memory.ListEviction(filepath.Join(home, ".v2mem", "store", "eviction.jsonl"), memory.EvictionFilter{Reason: memory.EvictionUnsplittable})
+	if err != nil || len(records) != 1 || !strings.Contains(records[0].Content, "需要模型拆分") {
+		t.Fatalf("original legacy row not evicted: %+v %v", records, err)
+	}
+}
+
 func TestMigrateCommandRejectsMissingSourceAndUnknownFlags(t *testing.T) {
 	if err := cmdMigrate([]string{"--db", filepath.Join(t.TempDir(), "missing.db")}); err == nil {
 		t.Fatal("expected missing source error")

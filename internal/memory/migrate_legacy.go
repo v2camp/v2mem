@@ -53,16 +53,6 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 	if samePath(dbPath, memoryPath) {
 		return report, errors.New("legacy database must differ from memory.md")
 	}
-	if !opts.DryRun {
-		// Read the consistent backup rather than racing a live legacy writer
-		// between the row scan and VACUUM snapshot.
-		backup, err := backupLegacyDB(dbPath)
-		if err != nil {
-			return report, err
-		}
-		report.BackupPath = backup
-		dbPath = backup
-	}
 	rows, err := readLegacyMemories(dbPath)
 	if err != nil {
 		return report, err
@@ -115,14 +105,16 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 			continue
 		}
 		pieces := []string{content}
-		if utf8.RuneCountInString(content) > maxContentRunes {
+		needsSplit := utf8.RuneCountInString(content) > maxContentRunes
+		if needsSplit {
 			if splitter == nil {
 				pieces = nil
+			} else if split, splitErr := splitter(content); splitErr != nil {
+				// Model/transport/JSON failures are local eviction cases, not a
+				// reason to abort unrelated rows in the migration.
+				pieces = nil
 			} else {
-				pieces, err = splitter(content)
-				if err != nil {
-					return report, fmt.Errorf("split legacy memory %q: %w", row.ID, err)
-				}
+				pieces = split
 			}
 		}
 		valid := make([]string, 0, len(pieces))
@@ -130,7 +122,8 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 		for _, piece := range pieces {
 			piece = normalizeContent(piece)
 			if piece == "" {
-				return report, fmt.Errorf("legacy memory %q: splitter returned empty content", row.ID)
+				allValid = false
+				continue
 			}
 			if ValidateContent(piece) == nil {
 				valid = append(valid, piece)
@@ -156,7 +149,9 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 				continue
 			}
 			id := row.ID
-			if !idPattern.MatchString(id) {
+			if !idPattern.MatchString(id) || needsSplit {
+				// Split pieces always get fresh deterministic IDs, even when
+				// the source row already carries a canonical ID.
 				id = migrationMemoryID(row.ID, project, i, piece)
 			}
 			if seenIDs[id] {
@@ -179,8 +174,17 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 			return report, fmt.Errorf("cannot queue unsplittable legacy memory %q: %w", record.ID, err)
 		}
 	}
+	if _, err := checkEvictionCapacity(evictions, newEvictions); err != nil {
+		return report, err
+	}
 	if opts.DryRun {
 		return report, nil
+	}
+	// Only create the consistent backup after the complete plan, including
+	// eviction capacity, has passed preflight.
+	report.BackupPath, err = backupLegacyDB(dbPath)
+	if err != nil {
+		return report, err
 	}
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
 		return report, err
@@ -324,6 +328,9 @@ func appendMigrationEvictions(path string, additions []EvictionRecord) error {
 	if err != nil {
 		return err
 	}
+	if _, err := checkEvictionCapacity(records, additions); err != nil {
+		return err
+	}
 	seen := make(map[string]bool, len(records))
 	for _, record := range records {
 		seen[record.ID] = true
@@ -337,6 +344,27 @@ func appendMigrationEvictions(path string, additions []EvictionRecord) error {
 		}
 	}
 	return nil
+}
+
+// checkEvictionCapacity rejects a migration that would trigger the general
+// queue's FIFO trimming. Idempotent retries and duplicate additions consume no
+// additional capacity.
+func checkEvictionCapacity(existing, additions []EvictionRecord) (int, error) {
+	seen := make(map[string]bool, len(existing))
+	for _, record := range existing {
+		seen[record.ID] = true
+	}
+	required := len(existing)
+	for _, record := range additions {
+		if !seen[record.ID] {
+			seen[record.ID] = true
+			required++
+		}
+	}
+	if required > evictionLimit {
+		return required, fmt.Errorf("eviction capacity exceeded: required %d records, limit %d", required, evictionLimit)
+	}
+	return required, nil
 }
 
 func normalizeLegacyRow(row legacyMemory) (project, content string, err error) {

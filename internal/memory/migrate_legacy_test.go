@@ -226,6 +226,42 @@ func TestMigrateLegacyDeterministicIDsAndSplitter(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyCanonicalSplitPiecesHaveUniqueDeterministicIDs(t *testing.T) {
+	canonical := "mem_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	dbPath := makeLegacyDB(t, []legacyRow{{id: canonical, project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
+	splitter := func(string) ([]string, error) {
+		return []string{"第一片事实", "第二片事实"}, nil
+	}
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, splitter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 2 {
+		t.Fatalf("canonical ID split skipped pieces: %+v", report)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil || len(doc.Entries) != 2 {
+		t.Fatalf("unexpected document: %+v %v", doc, err)
+	}
+	ids := []string{doc.Entries[0].ID, doc.Entries[1].ID}
+	if ids[0] == ids[1] || ids[0] == canonical || ids[1] == canonical {
+		t.Fatalf("split pieces reused legacy ID: %v", ids)
+	}
+	freshStore := t.TempDir()
+	if _, err := MigrateLegacy(dbPath, freshStore, splitter); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Parse(filepath.Join(freshStore, "memory.md"))
+	if err != nil || fresh.Entries[0].ID != ids[0] || fresh.Entries[1].ID != ids[1] {
+		t.Fatalf("split IDs not deterministic: %+v %v", fresh, err)
+	}
+	second, err := MigrateLegacy(dbPath, store, splitter)
+	if err != nil || second.Migrated != 0 || second.Skipped != 2 {
+		t.Fatalf("canonical split rerun not idempotent: %+v %v", second, err)
+	}
+}
+
 func TestMigrateLegacyUnsplittableEvictionIsIdempotent(t *testing.T) {
 	long := strings.Repeat("不能拆分", 12)
 	dbPath := makeLegacyDB(t, []legacyRow{{id: "long-legacy", project: "alpha", content: long, created: 1700000000}})
@@ -262,6 +298,68 @@ func TestMigrateLegacyUnsplittableEvictionIsIdempotent(t *testing.T) {
 	records, _ = ListEviction(evPath, EvictionFilter{})
 	if len(records) != 1 {
 		t.Fatalf("duplicate eviction records: %+v", records)
+	}
+}
+
+func TestMigrateLegacyEvictionCapacityPreflightHasNoPartialWrites(t *testing.T) {
+	store := t.TempDir()
+	evictionPath := filepath.Join(store, "eviction.jsonl")
+	for i := 0; i < evictionLimit-1; i++ {
+		if err := AppendEviction(evictionPath, queueEviction(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	memoryPath := filepath.Join(store, "memory.md")
+	existing := Document{Entries: []Entry{{ID: "mem_01ARZ3NDEKTSV4RRFFQ69G5FAV", Project: "alpha", Date: "2026-01-01", Content: "已有记忆"}}}
+	if err := WriteAtomic(memoryPath, existing); err != nil {
+		t.Fatal(err)
+	}
+	beforeMemory, _ := os.ReadFile(memoryPath)
+	beforeEviction, _ := os.ReadFile(evictionPath)
+	dbPath := makeLegacyDB(t, []legacyRow{
+		{id: "long-1", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000},
+		{id: "long-2", project: "alpha", content: strings.Repeat("短", 31), created: 1700000001},
+	})
+	beforeSourceDir, err := os.ReadDir(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		_, err := MigrateLegacy(dbPath, store, nil)
+		if err == nil || !strings.Contains(err.Error(), "501") || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("attempt %d: capacity error must report required 501 / limit 500, got %v", attempt, err)
+		}
+		afterMemory, _ := os.ReadFile(memoryPath)
+		afterEviction, _ := os.ReadFile(evictionPath)
+		if string(beforeMemory) != string(afterMemory) || string(beforeEviction) != string(afterEviction) {
+			t.Fatalf("attempt %d: capacity failure partially wrote outputs", attempt)
+		}
+		afterSourceDir, err := os.ReadDir(filepath.Dir(dbPath))
+		if err != nil || len(afterSourceDir) != len(beforeSourceDir) {
+			t.Fatalf("attempt %d: capacity failure wrote a backup: entries=%d err=%v", attempt, len(afterSourceDir), err)
+		}
+	}
+	records, err := ListEviction(evictionPath, EvictionFilter{})
+	if err != nil || len(records) != evictionLimit-1 {
+		t.Fatalf("FIFO records were trimmed: count=%d err=%v", len(records), err)
+	}
+}
+
+func TestAppendMigrationEvictionsPreflightsCapacity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eviction.jsonl")
+	for i := 0; i < evictionLimit; i++ {
+		if err := AppendEviction(path, queueEviction(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := os.ReadFile(path)
+	err := appendMigrationEvictions(path, []EvictionRecord{queueEviction(999)})
+	if err == nil || !strings.Contains(err.Error(), "501") {
+		t.Fatalf("expected required capacity 501, got %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(before) != string(after) {
+		t.Fatal("capacity preflight trimmed or modified existing records")
 	}
 }
 
@@ -365,16 +463,43 @@ func TestMigrateLegacyBackupFailureWritesNoOutputs(t *testing.T) {
 	}
 }
 
-func TestMigrateLegacySplitterFailureWritesNoOutputs(t *testing.T) {
-	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
-	store := t.TempDir()
-	if _, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
-		return nil, errors.New("model failed")
-	}); err == nil {
-		t.Fatal("expected splitter error")
-	}
-	if _, err := os.Stat(filepath.Join(store, "memory.md")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("output written after splitter failure: %v", err)
+func TestMigrateLegacySplitterFailuresEvictWholeRowAndContinue(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pieces []string
+		err    error
+	}{
+		{name: "model error", err: errors.New("model failed")},
+		{name: "malformed JSON", err: errors.New("invalid JSON")},
+		{name: "empty output"},
+		{name: "empty piece", pieces: []string{"  "}},
+		{name: "partial invalid", pieces: []string{"有效短事实", strings.Repeat("仍然太长", 8)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := strings.Repeat("必须完整保留的原始记忆", 3)
+			dbPath := makeLegacyDB(t, []legacyRow{
+				{id: "legacy", project: "alpha", content: original, created: 1700000000},
+				{id: "after", project: "alpha", content: "后续正常记忆", created: 1700000001},
+			})
+			store := t.TempDir()
+			report, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+				return tc.pieces, tc.err
+			})
+			if err != nil {
+				t.Fatalf("splitter failure aborted migration: %v", err)
+			}
+			if report.Migrated != 1 || report.Unsplittable != 1 {
+				t.Fatalf("unexpected report: %+v", report)
+			}
+			records, err := ListEviction(filepath.Join(store, "eviction.jsonl"), EvictionFilter{Reason: EvictionUnsplittable})
+			if err != nil || len(records) != 1 || records[0].Content != original {
+				t.Fatalf("original row not preserved: %+v %v", records, err)
+			}
+			doc, err := Parse(filepath.Join(store, "memory.md"))
+			if err != nil || len(doc.Entries) != 1 || doc.Entries[0].Content != "后续正常记忆" {
+				t.Fatalf("migration did not continue: %+v %v", doc, err)
+			}
+		})
 	}
 }
 
@@ -421,15 +546,6 @@ func TestMigrateLegacyRejectsMalformedExistingFiles(t *testing.T) {
 	}
 	if _, err := MigrateLegacy(dbPath, store, nil); err == nil {
 		t.Fatal("expected existing eviction parse error")
-	}
-}
-
-func TestMigrateLegacyRejectsEmptySplitPiece(t *testing.T) {
-	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
-	if _, err := MigrateLegacy(dbPath, t.TempDir(), func(string) ([]string, error) {
-		return []string{"  "}, nil
-	}); err == nil {
-		t.Fatal("expected empty split piece error")
 	}
 }
 
