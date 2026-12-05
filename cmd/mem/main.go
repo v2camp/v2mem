@@ -43,6 +43,7 @@ const usageText = `v2mem (mem) — 个人 Agent 记忆系统
   mem export [路径.jsonl]          导出为 JSONL（省略路径则写标准输出）
   mem import <路径.jsonl>          按 (content_hash, project) 归并进本地库
   mem import-transcript [选项]     从 Claude 会话 JSONL 回填观测（默认不写 memories）
+  mem migrate [选项]               一次性迁移旧 SQLite memories 到 memory.md（只读旧库并备份）
   mem distill [选项]                从证据 Bundle 抽出候选（--proposal 或 --bundle；不写 memories）
                                     --quarantined/--requeue/--gaps 为运维出口，需单独使用
   mem judge [选项]                  准入判定：只记 verdict，不改状态（影子期）
@@ -82,6 +83,13 @@ add 选项:
   --no-scrub       关闭密钥打码（仅本地调试）
   --salience <f>   重要性 0..1（默认 0.5）
   --ttl <dur>      硬过期，如 720h（默认不过期）
+
+migrate 选项:
+  --db <path>          旧库路径（默认 ~/.v2mem/store/store.db）
+  --store <dir>        Markdown 存储目录（默认 ~/.v2mem/store）
+  --index <path>       重建索引路径（默认 ~/.v2mem/index/mem.db）
+  --model-config <p>   模型配置（默认 ~/.v2mem/model.json）
+  --dry-run            只读预演：不调用模型、不备份、不写文件
 
 search 选项:
   --limit <n>      返回条数（默认 10）
@@ -156,7 +164,7 @@ var knownSubcommands = []string{
 	"add", "search", "asset", "ls", "stats", "touch", "show", "feedback", "forget", "notes", "lexicon",
 	"gc", "consolidate", "maintain", "export", "import", "import-transcript", "sync", "hook", "harness",
 	"init", "uninstall", "ingest", "budget", "audit", "eval", "mcp", "help",
-	"distill", "accept", "reject", "judge", "setup",
+	"distill", "accept", "reject", "judge", "setup", "migrate",
 	"review", "repair",
 }
 
@@ -252,6 +260,8 @@ func dispatch(args []string) error {
 		err = cmdImport(args[1:])
 	case "import-transcript":
 		err = cmdImportTranscript(args[1:])
+	case "migrate":
+		err = cmdMigrate(args[1:])
 	case "distill":
 		err = cmdDistill(args[1:])
 	case "judge":

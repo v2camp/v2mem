@@ -1,0 +1,554 @@
+package memory
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+type legacyRow struct {
+	id, project, content string
+	created              int64
+	superseded           string
+}
+
+func makeLegacyDB(t *testing.T, rows []legacyRow) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "mem.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE memories (
+		id TEXT PRIMARY KEY, content TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+		last_seen_at INTEGER NOT NULL, expires_at INTEGER, superseded_by TEXT,
+		origin_device TEXT NOT NULL, origin_tool TEXT NOT NULL DEFAULT '',
+		source TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT '',
+		provenance TEXT, access_count INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE observations (id TEXT PRIMARY KEY, content TEXT);
+	CREATE TABLE candidates (id TEXT PRIMARY KEY, content TEXT);
+	CREATE TABLE evidence (id TEXT PRIMARY KEY, content TEXT);
+	CREATE TABLE audit (id TEXT PRIMARY KEY, content TEXT);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		_, err = db.Exec(`INSERT INTO memories
+			(id, content, project, created_at, updated_at, last_seen_at, superseded_by, origin_device)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'test')`, row.id, row.content, row.project,
+			row.created, row.created, row.created, row.superseded)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+func TestMigrateLegacyReadsOnlyMemoriesAndLeavesSourceUnchanged(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{
+		{id: "mem_01ARZ3NDEKTSV4RRFFQ69G5FAV", project: "alpha", content: "保留正式记忆", created: 1700000000},
+		{id: "other", project: "alpha", content: "另一条正式记忆", created: 1700000000},
+		{id: "old", project: "alpha", content: "已被归并记忆", created: 1700000000, superseded: "new"},
+	})
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, _ := os.Stat(dbPath)
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		t.Fatal("short memories must not call the splitter")
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SourceRows != 3 || report.Migrated != 2 || report.Skipped != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Entries) != 2 {
+		t.Fatalf("got %d entries, want 2", len(doc.Entries))
+	}
+	after, _ := os.ReadFile(dbPath)
+	infoAfter, _ := os.Stat(dbPath)
+	if string(before) != string(after) || !infoBefore.ModTime().Equal(infoAfter.ModTime()) {
+		t.Fatal("source database was modified")
+	}
+	ro, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if _, err := ro.Exec(`INSERT INTO memories (id) VALUES ('write-check')`); err == nil {
+		t.Fatal("source unexpectedly writable")
+	}
+	if _, err := os.Stat(filepath.Join(store, "pending.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("migration must not copy pending: %v", err)
+	}
+}
+
+func TestMigrateLegacyDeterministicIDsAndSplitter(t *testing.T) {
+	content := strings.Repeat("需要拆分的记忆内容", 5)
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy random id", project: "alpha", content: content, created: 1700000000}})
+	calls := 0
+	splitter := func(got string) ([]string, error) {
+		calls++
+		if got != content {
+			t.Fatalf("splitter input = %q", got)
+		}
+		return []string{"第一条原子事实", "第二条原子事实"}, nil
+	}
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, splitter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || report.Migrated != 2 {
+		t.Fatalf("calls=%d report=%+v", calls, report)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := regexp.MustCompile(`^mem_[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
+	for _, entry := range doc.Entries {
+		if !pattern.MatchString(entry.ID) || !utf8.ValidString(entry.ID) {
+			t.Fatalf("non-canonical generated ID %q", entry.ID)
+		}
+	}
+	if doc.Entries[0].ID == doc.Entries[1].ID {
+		t.Fatal("pieces must have different IDs")
+	}
+	firstIDs := []string{doc.Entries[0].ID, doc.Entries[1].ID}
+	second, err := MigrateLegacy(dbPath, store, splitter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Migrated != 0 || second.Skipped != 2 || calls != 2 {
+		t.Fatalf("rerun was not idempotent: report=%+v calls=%d", second, calls)
+	}
+	again, _ := Parse(filepath.Join(store, "memory.md"))
+	for i := range firstIDs {
+		if again.Entries[i].ID != firstIDs[i] {
+			t.Fatalf("ID changed on rerun: %q != %q", again.Entries[i].ID, firstIDs[i])
+		}
+	}
+	// A fresh destination must derive exactly the same IDs from the source.
+	freshStore := t.TempDir()
+	if _, err := MigrateLegacy(dbPath, freshStore, splitter); err != nil {
+		t.Fatal(err)
+	}
+	freshDoc, err := Parse(filepath.Join(freshStore, "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range firstIDs {
+		if freshDoc.Entries[i].ID != firstIDs[i] {
+			t.Fatalf("fresh migration ID = %q, want %q", freshDoc.Entries[i].ID, firstIDs[i])
+		}
+	}
+}
+
+func TestMigrateLegacyUnsplittableEvictionIsIdempotent(t *testing.T) {
+	long := strings.Repeat("不能拆分", 12)
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "long-legacy", project: "alpha", content: long, created: 1700000000}})
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		return []string{strings.Repeat("仍然太长", 8)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Unsplittable != 1 || report.Migrated != 0 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	evPath := filepath.Join(store, "eviction.jsonl")
+	records, err := ListEviction(evPath, EvictionFilter{Reason: EvictionUnsplittable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].Source != "migration" || records[0].Project != "alpha" {
+		t.Fatalf("unexpected eviction records: %+v", records)
+	}
+	if _, err := Parse(filepath.Join(store, "memory.md")); err != nil {
+		t.Fatal(err)
+	}
+	second, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		return []string{strings.Repeat("仍然太长", 8)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Unsplittable != 0 {
+		t.Fatalf("rerun evicted again: %+v", second)
+	}
+	records, _ = ListEviction(evPath, EvictionFilter{})
+	if len(records) != 1 {
+		t.Fatalf("duplicate eviction records: %+v", records)
+	}
+}
+
+func TestMigrateLegacyBackupBeforeOutputsAndNeverDeletesSource(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: "需要备份的记忆", created: 1700000000}})
+	before, _ := os.ReadFile(dbPath)
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.BackupPath == "" {
+		t.Fatal("missing backup path")
+	}
+	backupDB, err := sql.Open("sqlite", "file:"+report.BackupPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backupDB.Close()
+	var content string
+	if err := backupDB.QueryRow(`SELECT content FROM memories WHERE id = 'legacy'`).Scan(&content); err != nil || content != "需要备份的记忆" {
+		t.Fatalf("backup missing source memory: content=%q err=%v", content, err)
+	}
+	after, _ := os.ReadFile(dbPath)
+	if string(before) != string(after) {
+		t.Fatal("backup modified source database")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("source was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store, "memory.md")); err != nil {
+		t.Fatalf("missing output: %v", err)
+	}
+}
+
+func TestMigrateLegacyMergesNormalizedContentAndPreservesExisting(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{
+		{id: "new", project: "alpha", content: "  已有   相同内容  ", created: 1700000000},
+		{id: "new-2", project: "alpha", content: "新增记忆", created: 1700000001},
+		{id: "new-3", project: "beta", content: "已有相同内容", created: 1700000002},
+	})
+	store := t.TempDir()
+	existing := Document{Entries: []Entry{{ID: "mem_01ARZ3NDEKTSV4RRFFQ69G5FAV", Project: "alpha", Date: "2026-01-01", Content: "已有 相同内容"}}}
+	if err := WriteAtomic(filepath.Join(store, "memory.md"), existing); err != nil {
+		t.Fatal(err)
+	}
+	report, err := MigrateLegacy(dbPath, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 2 || report.Skipped != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	doc, _ := Parse(filepath.Join(store, "memory.md"))
+	if len(doc.Entries) != 3 || doc.Entries[0].Content != "已有 相同内容" {
+		t.Fatalf("existing document not preserved: %+v", doc)
+	}
+}
+
+func TestMigrateLegacyDryRunHasNoSideEffects(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: "只读预演记忆", created: 1700000000}})
+	store := filepath.Join(t.TempDir(), "store")
+	report, err := MigrateLegacyWithOptions(dbPath, store, func(string) ([]string, error) {
+		t.Fatal("dry-run called splitter")
+		return nil, nil
+	}, LegacyMigrationOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.DryRun || report.Migrated != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if _, err := os.Stat(store); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run created store: %v", err)
+	}
+}
+
+func TestMigrateLegacyRejectsSourceAsOutputPath(t *testing.T) {
+	dbPath := makeLegacyDB(t, nil)
+	store := t.TempDir()
+	if err := os.Rename(dbPath, filepath.Join(store, "memory.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacy(filepath.Join(store, "memory.md"), store, nil); err == nil {
+		t.Fatal("expected source/output collision rejection")
+	}
+}
+
+func TestMigrateLegacyBackupFailureWritesNoOutputs(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: "备份失败时不写输出", created: 1700000000}})
+	if err := os.Chmod(filepath.Dir(dbPath), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Dir(dbPath), 0o700)
+	store := t.TempDir()
+	if _, err := MigrateLegacy(dbPath, store, nil); err == nil {
+		t.Fatal("expected backup failure")
+	}
+	if _, err := os.Stat(filepath.Join(store, "memory.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("output written after backup failure: %v", err)
+	}
+}
+
+func TestMigrateLegacySplitterFailureWritesNoOutputs(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
+	store := t.TempDir()
+	if _, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		return nil, errors.New("model failed")
+	}); err == nil {
+		t.Fatal("expected splitter error")
+	}
+	if _, err := os.Stat(filepath.Join(store, "memory.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("output written after splitter failure: %v", err)
+	}
+}
+
+func TestMigrateLegacyRejectsInvalidInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		project string
+		empty   bool
+	}{
+		{name: "invalid project", content: "有效内容", project: "@bad"},
+		{name: "empty project token", content: "有效内容", project: "two words"},
+		{name: "empty content", content: "   ", project: "alpha", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: tc.project, content: tc.content, created: 1700000000}})
+			store := t.TempDir()
+			opts := LegacyMigrationOptions{DryRun: true}
+			if tc.empty {
+				opts.DryRun = false
+			}
+			if _, err := MigrateLegacyWithOptions(dbPath, store, nil, opts); err == nil {
+				t.Fatal("expected invalid legacy row error")
+			}
+		})
+	}
+	if _, err := MigrateLegacy("", t.TempDir(), nil); err == nil {
+		t.Fatal("expected empty path error")
+	}
+}
+
+func TestMigrateLegacyRejectsMalformedExistingFiles(t *testing.T) {
+	dbPath := makeLegacyDB(t, nil)
+	store := t.TempDir()
+	if err := os.WriteFile(filepath.Join(store, "memory.md"), []byte("not canonical"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacy(dbPath, store, nil); err == nil {
+		t.Fatal("expected existing document parse error")
+	}
+	store = t.TempDir()
+	if err := os.WriteFile(filepath.Join(store, "eviction.jsonl"), []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacy(dbPath, store, nil); err == nil {
+		t.Fatal("expected existing eviction parse error")
+	}
+}
+
+func TestMigrateLegacyRejectsEmptySplitPiece(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
+	if _, err := MigrateLegacy(dbPath, t.TempDir(), func(string) ([]string, error) {
+		return []string{"  "}, nil
+	}); err == nil {
+		t.Fatal("expected empty split piece error")
+	}
+}
+
+func TestMigrateLegacyPartialInvalidSplitEvictsWholeMemory(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		return []string{"有效短事实", strings.Repeat("仍然太长", 8)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Migrated != 0 || report.Unsplittable != 1 {
+		t.Fatalf("partial split silently dropped content: %+v", report)
+	}
+	records, _ := ListEviction(filepath.Join(store, "eviction.jsonl"), EvictionFilter{Reason: EvictionUnsplittable})
+	if len(records) != 1 {
+		t.Fatalf("whole original memory not preserved: %+v", records)
+	}
+}
+
+func TestMigrateLegacySkipsIDCollisionAndDuplicatePieces(t *testing.T) {
+	id := "mem_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	dbPath := makeLegacyDB(t, []legacyRow{{id: id, project: "alpha", content: "不同的新内容", created: 1700000000}})
+	store := t.TempDir()
+	doc := Document{Entries: []Entry{{ID: id, Project: "alpha", Date: "2026-01-01", Content: "已有内容"}}}
+	if err := WriteAtomic(filepath.Join(store, "memory.md"), doc); err != nil {
+		t.Fatal(err)
+	}
+	report, err := MigrateLegacy(dbPath, store, nil)
+	if err != nil || report.Skipped != 1 || report.Migrated != 0 {
+		t.Fatalf("ID collision not skipped: %+v %v", report, err)
+	}
+	dbPath = makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000}})
+	report, err = MigrateLegacy(dbPath, t.TempDir(), func(string) ([]string, error) {
+		return []string{"相同事实", " 相同事实 "}, nil
+	})
+	if err != nil || report.Migrated != 1 || report.Skipped != 1 {
+		t.Fatalf("duplicate pieces not skipped: %+v %v", report, err)
+	}
+}
+
+func TestMigrateLegacyEmptySourceCreatesCanonicalDocument(t *testing.T) {
+	dbPath := makeLegacyDB(t, nil)
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil || len(doc.Entries) != 0 || report.SourceRows != 0 {
+		t.Fatalf("unexpected empty migration: %+v %+v %v", report, doc, err)
+	}
+}
+
+func TestMigrateLegacyRejectsOversizedEvictionAndBadStore(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 2000), created: 1700000000}})
+	if _, err := MigrateLegacy(dbPath, t.TempDir(), nil); err == nil {
+		t.Fatal("expected oversized eviction error")
+	}
+	dbPath = makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: "正常内容", created: 1700000000}})
+	store := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(store, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacy(dbPath, store, nil); err == nil {
+		t.Fatal("expected invalid store path error")
+	}
+}
+
+func TestMigrateLegacyHelpersRejectInvalidSources(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := readLegacyMemories(dir); err == nil {
+		t.Fatal("expected directory source error")
+	}
+	if _, err := readLegacyMemories(filepath.Join(dir, "missing.db")); err == nil {
+		t.Fatal("expected missing source error")
+	}
+	if _, err := backupLegacyDB(dir); err == nil {
+		t.Fatal("expected backup failure for directory")
+	}
+	emptyDB := filepath.Join(dir, "empty.db")
+	empty, err := sql.Open("sqlite", emptyDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := empty.Exec(`CREATE TABLE unrelated (id TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	empty.Close()
+	if _, err := readLegacyMemories(emptyDB); err == nil {
+		t.Fatal("expected missing memories table error")
+	}
+	plain := filepath.Join(dir, "plain.db")
+	if err := os.WriteFile(plain, []byte("not sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readLegacyMemories(plain); err == nil {
+		t.Fatal("expected query failure for non-SQLite source")
+	}
+	if _, err := backupLegacyDB(plain); err == nil {
+		t.Fatal("expected VACUUM failure for non-SQLite source")
+	}
+	if err := appendMigrationEvictions(dir, nil); err == nil {
+		t.Fatal("expected eviction lock failure")
+	}
+	bad := filepath.Join(dir, "bad.jsonl")
+	if err := os.WriteFile(bad, []byte("bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendMigrationEvictions(bad, nil); err == nil {
+		t.Fatal("expected eviction parse failure")
+	}
+}
+
+func TestMigrateLegacyDryRunValidatesEvictionCapacity(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: strings.Repeat("长", 2000), created: 1700000000}})
+	if _, err := MigrateLegacyWithOptions(dbPath, t.TempDir(), nil, LegacyMigrationOptions{DryRun: true}); err == nil {
+		t.Fatal("dry-run must report content that cannot fit in eviction")
+	}
+}
+
+func TestMigrateLegacyReadAndWriteFailures(t *testing.T) {
+	if _, err := MigrateLegacyWithOptions(filepath.Join(t.TempDir(), "missing.db"), t.TempDir(), nil, LegacyMigrationOptions{DryRun: true}); err == nil {
+		t.Fatal("expected dry-run source read error")
+	}
+	badSchema := filepath.Join(t.TempDir(), "scan.db")
+	db, err := sql.Open("sqlite", badSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE memories (id TEXT, content TEXT, project TEXT, created_at INTEGER, superseded_by TEXT);
+		INSERT INTO memories (id) VALUES (NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err := readLegacyMemories(badSchema); err == nil {
+		t.Fatal("expected row scan error")
+	}
+	for _, withEntry := range []bool{false, true} {
+		dbPath := makeLegacyDB(t, nil)
+		if withEntry {
+			dbPath = makeLegacyDB(t, []legacyRow{{id: "legacy", project: "alpha", content: "有效内容", created: 1700000000}})
+		}
+		store := t.TempDir()
+		if err := os.Chmod(store, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		_, err := MigrateLegacy(dbPath, store, nil)
+		os.Chmod(store, 0o700)
+		if err == nil {
+			t.Fatalf("expected output write failure (withEntry=%v)", withEntry)
+		}
+	}
+}
+
+func TestAppendMigrationEvictionsRejectsInvalidRecordAndPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eviction.jsonl")
+	if err := appendMigrationEvictions(path, []EvictionRecord{{ID: "bad"}}); err == nil {
+		t.Fatal("expected invalid eviction error")
+	}
+	blocked := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocked, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendMigrationEvictions(filepath.Join(blocked, "eviction.jsonl"), nil); err == nil {
+		t.Fatal("expected eviction lock error")
+	}
+}
+
+func TestMigrateLegacyUsesUTCAndEvictionTimestamp(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "long", project: "", content: strings.Repeat("长", 31), created: 1700000000}})
+	store := t.TempDir()
+	if _, err := MigrateLegacy(dbPath, store, nil); err != nil {
+		t.Fatal(err)
+	}
+	records, _ := ListEviction(filepath.Join(store, "eviction.jsonl"), EvictionFilter{})
+	if len(records) != 1 || records[0].Project != "global" {
+		t.Fatalf("unexpected records: %+v", records)
+	}
+	if _, err := time.Parse(time.RFC3339, records[0].CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+}

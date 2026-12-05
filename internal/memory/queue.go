@@ -15,15 +15,16 @@ import (
 )
 
 const (
-	pendingLimit        = 500
-	evictionLimit       = 500
-	maxEvictionBytes    = 4 * 1024
-	EvictionLowValue    = "low_value"
-	EvictionDuplicate   = "duplicate"
-	EvictionSensitive   = "sensitive"
-	EvictionModelDown   = "model_unavailable"
-	EvictionUserDeleted = "user_deleted"
-	EvictionOverflow    = "pending_overflow"
+	pendingLimit         = 500
+	evictionLimit        = 500
+	maxEvictionBytes     = 4 * 1024
+	EvictionLowValue     = "low_value"
+	EvictionDuplicate    = "duplicate"
+	EvictionSensitive    = "sensitive"
+	EvictionModelDown    = "model_unavailable"
+	EvictionUserDeleted  = "user_deleted"
+	EvictionOverflow     = "pending_overflow"
+	EvictionUnsplittable = "unsplittable"
 )
 
 // Candidate is one queued capture. CreatedAt is an RFC3339 timestamp.
@@ -300,7 +301,7 @@ func validateEviction(record EvictionRecord) error {
 
 func validEvictionReason(reason string) bool {
 	switch reason {
-	case EvictionLowValue, EvictionDuplicate, EvictionSensitive, EvictionModelDown, EvictionUserDeleted, EvictionOverflow:
+	case EvictionLowValue, EvictionDuplicate, EvictionSensitive, EvictionModelDown, EvictionUserDeleted, EvictionOverflow, EvictionUnsplittable:
 		return true
 	default:
 		return false

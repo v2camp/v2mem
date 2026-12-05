@@ -33,10 +33,10 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 	return buf.String(), runErr
 }
 
-// 命令面收编：迁移/批量/候选查看已彻底删除，不留「已下线」壳。
+// 命令面收编：批量/候选查看已彻底删除，不留「已下线」壳。
 // 调用它们与其它未知子命令同级：退出码 2，提示未知命令。
 func TestRemovedSubcommandsAreUnknown(t *testing.T) {
-	for _, name := range []string{"migrate", "batch", "candidates"} {
+	for _, name := range []string{"batch", "candidates"} {
 		t.Run(name, func(t *testing.T) {
 			var code int
 			out := captureStderr(t, func() { code = run([]string{name}) })
@@ -50,21 +50,24 @@ func TestRemovedSubcommandsAreUnknown(t *testing.T) {
 	}
 }
 
-// knownSubcommands 是命令面的唯一清单：被删的三条不得再出现。
+// knownSubcommands 是命令面的唯一清单：被删命令不得再出现，迁移命令必须注册。
 func TestKnownSubcommandsExcludesRemovedCommands(t *testing.T) {
 	known := map[string]bool{}
 	for _, s := range knownSubcommands {
 		known[s] = true
 	}
-	for _, removed := range []string{"migrate", "batch", "candidates"} {
+	for _, removed := range []string{"batch", "candidates"} {
 		if known[removed] {
 			t.Errorf("knownSubcommands 仍包含已下线命令 %q", removed)
 		}
 	}
+	if !known["migrate"] {
+		t.Error("knownSubcommands 缺少 migrate")
+	}
 	// 37 → 34：基线 b2cc2b9 的清单是 37 条（设计文档里的「33」早于 setup/review 等新增）。
-	// 34 → 35：新增 repair（证据链修复入口）。
-	if len(knownSubcommands) != 35 {
-		t.Fatalf("命令面应为 35 条，got %d", len(knownSubcommands))
+	// 34 → 35：新增 repair；Task 5 新增 migrate 后为 36 条。
+	if len(knownSubcommands) != 36 {
+		t.Fatalf("命令面应为 36 条，got %d", len(knownSubcommands))
 	}
 }
 

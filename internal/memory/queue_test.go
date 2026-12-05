@@ -334,7 +334,7 @@ func TestEvictionValidationSizeAndLocalPermissions(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "eviction.jsonl")
 	valid := queueEviction(1)
-	for _, reason := range []string{"low_value", "duplicate", "sensitive", "model_unavailable", "user_deleted", "pending_overflow"} {
+	for _, reason := range []string{"low_value", "duplicate", "sensitive", "model_unavailable", "user_deleted", "pending_overflow", "unsplittable"} {
 		record := valid
 		record.Reason = reason
 		if err := AppendEviction(path, record); err != nil {
