@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 架构参考：mem0 与 agentmemory
 
 > **定位**：**全面**架构参考，不是只借鉴观测。回答「这两个成熟实现做过哪些架构选择、代价是什么、

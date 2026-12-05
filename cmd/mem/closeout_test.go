@@ -57,8 +57,7 @@ func TestStopMarkerRoutesToCloseout(t *testing.T) {
 
 func TestMCPCloseoutQueuesCandidate(t *testing.T) {
 	paths := setupNewHookHome(t)
-	s := &mcpServer{}
-	resp := s.toolCloseout(1, map[string]any{"summary": "MCP 收尾结论", "project": "demo", "session": "mcp-s1"})
+	resp := mcpNewCall(1, "closeout", map[string]any{"summary": "MCP 收尾结论", "project": "demo", "session": "mcp-s1"})
 	if resp["error"] != nil {
 		t.Fatalf("mcp closeout error: %+v", resp)
 	}

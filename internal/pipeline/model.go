@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/v2camp/v2mem/internal/distill"
+	"github.com/v2camp/v2mem/internal/memory"
 )
 
 // Completer turns one prompt into one raw model response.
@@ -64,6 +65,14 @@ func NewFallbackFromConfig(cfg distill.ModelConfig) Fallback {
 		f.Secondary = completerFunc(complete)
 	}
 	return f
+}
+
+// ProbePrompt returns a synthetic prompt in the exact shape used by Run, so
+// setup can verify the model against the real contract instead of a lookalike.
+func ProbePrompt() string {
+	return buildPrompt([]memory.Candidate{{
+		ID: "setup", Project: "setup", Content: "我偏好所有回复都用短句，不要长段落",
+	}}, "setup", "")
 }
 
 // FactSet is one candidate's promoted facts. An empty Facts list means the

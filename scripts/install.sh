@@ -398,4 +398,4 @@ fi
 
 finish_path_hint
 printf '\n✓ 安装完成：%s\n' "$DEST"
-printf '  运行 mem stats 验证，或 mem init 接入你本机的 AI 工具。\n'
+printf '  运行 mem status 验证，或 mem init 接入你本机的 AI 工具。\n'

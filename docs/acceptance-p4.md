@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # P4 验收包：eval flow 基线与 U 类走查清单（acceptance-p4）
 
 > **定位**：波 5 的验收交付物。回答两件事——①「准出率/严密度」的 G1–G13 逐跳

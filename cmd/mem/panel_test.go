@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/v2camp/v2mem/internal/distill"
 	"github.com/v2camp/v2mem/internal/harness"
@@ -13,7 +14,7 @@ import (
 
 func TestStatusSnapshotAndRenderers(t *testing.T) {
 	paths := setupNewHookHome(t)
-	if err := memory.AppendMetric(paths.MetricsDir, "2026-12-05", memory.Metric{Captured: 3, EffectiveHits: 2, Evicted: 1}); err != nil {
+	if err := memory.AppendMetric(paths.MetricsDir, time.Now().Format("2006-01-02"), memory.Metric{Captured: 3, EffectiveHits: 2, Evicted: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Dir(paths.IndexPath), 0o755); err != nil {

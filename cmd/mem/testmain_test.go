@@ -52,7 +52,7 @@ func TestInitWithoutProjectNeverTouchesRealHome(t *testing.T) {
 	if tmpHome == "" || !strings.Contains(tmpHome, "v2mem-testhome-") {
 		t.Fatalf("测试 HOME 未生效，got %q", tmpHome)
 	}
-	out, err := withStdin(t, "codex\n", func() error { return cmdInit(nil) })
+	out, err := captureStdout(t, func() error { return cmdInit([]string{"--harness", "codex", "--dry-run"}) })
 	if err != nil {
 		t.Fatalf("cmdInit: %v", err)
 	}

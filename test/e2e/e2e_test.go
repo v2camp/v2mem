@@ -1,8 +1,8 @@
 //go:build e2e
 
-// 端到端测试：黑盒跑真实二进制，覆盖 安装→初始化→使用→维护→优化→评测→卸载
-// 全生命周期核心动线。不 import 任何内部包，只断言命令输出与副作用。
-// 运行：make test-e2e（= go test -tags e2e -count=1 -v ./test/e2e）
+// 端到端测试：黑盒跑真实二进制，覆盖
+// 安装 → 配模型 → 初始化（文件管线 + 宿主 hooks）→ 钩子捕获 → 批量提炼 →
+// 检索 → 状态 → 卸载 的完整动线。不 import 内部包，只断言命令输出与文件副作用。
 package e2e
 
 import (
@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 var repoRoot string
@@ -39,30 +38,29 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// env 是隔离环境：HOME 指向临时目录，库/词库/工具配置全部落内。
 type env struct {
 	home string
-	db   string
-	bin  string // mem 二进制（install 阶段后设置）
+	bin  string
+	path string // 额外的 PATH 前缀（假 CLI）
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	home := t.TempDir()
-	return &env{home: home, db: filepath.Join(home, ".v2mem", "mem.db")}
+	return &env{home: t.TempDir()}
 }
 
 // run 执行命令并返回合并输出；HOME 重定向到隔离目录。
-func (e *env) run(t *testing.T, name, bin string, args ...string) string {
+func (e *env) run(t *testing.T, name string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(bin, args...)
+	cmd := exec.Command(name, args...)
 	cmd.Dir = repoRoot
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "HOME=") {
+		if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "PATH=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
 	cmd.Env = append(cmd.Env, "HOME="+e.home)
+	cmd.Env = append(cmd.Env, "PATH="+e.path+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if goModCache != "" {
 		cmd.Env = append(cmd.Env, "GOMODCACHE="+goModCache, "GOPATH="+goPath, "GOCACHE="+goCache)
 	}
@@ -73,51 +71,84 @@ func (e *env) run(t *testing.T, name, bin string, args ...string) string {
 	return string(out)
 }
 
-// runMem 跑 mem 二进制；--db 是子命令级选项，插在子命令之后。
-func (e *env) runMem(t *testing.T, name string, args ...string) string {
+func (e *env) mem(t *testing.T, args ...string) string {
 	t.Helper()
 	if e.bin == "" {
-		t.Fatal("mem 二进制未就绪（install 阶段未运行）")
+		t.Fatal("mem 二进制未就绪（构建阶段未运行）")
 	}
-	full := append([]string{args[0], "--db", e.db}, args[1:]...)
-	return e.run(t, name, e.bin, full...)
+	return e.run(t, e.bin, args...)
 }
 
-type hitRow struct {
-	ID      string `json:"id"`
-	Content string `json:"content"`
-}
-
-type exportRow struct {
-	ContentHash string `json:"content_hash"`
-	Content     string `json:"content"`
-}
-
-func parseJSONL[T any](t *testing.T, data string) []T {
+// build 用当前 worktree 源码构建真实二进制。install.sh --from-source 会浅克隆
+// 远端 main，测的是已发布代码而不是本次改动；脚本自身由 make test-install 的
+// mock 用例覆盖，这里只验证产物可用性。
+func (e *env) build(t *testing.T) {
 	t.Helper()
-	var out []T
-	for _, ln := range strings.Split(strings.TrimSpace(data), "\n") {
-		if ln == "" {
-			continue
-		}
-		var v T
-		if err := json.Unmarshal([]byte(ln), &v); err != nil {
-			t.Fatalf("jsonl 解析失败: %v\n%s", err, ln)
-		}
-		out = append(out, v)
+	binDir := filepath.Join(e.home, "install-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	return out
+	dst := filepath.Join(binDir, "mem")
+	cmd := exec.Command("go", "build", "-o", dst, "./cmd/mem")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	e.bin = dst
 }
 
-// parseJSON 解析整段 JSON 数组（ls --json 的输出形态，与 export 的 JSONL 不同）。
-func parseJSON[T any](t *testing.T, data string) []T {
+// memWithStdin 把 stdin 交给钩子，返回 stdout+stderr。
+func (e *env) memWithStdin(t *testing.T, name, input string, args ...string) string {
 	t.Helper()
-	var out []T
-	if err := json.Unmarshal([]byte(data), &out); err != nil {
-		t.Fatalf("json 解析失败: %v\n%s", err, data)
+	cmd := exec.Command(e.bin, args...)
+	cmd.Dir = repoRoot
+	cmd.Stdin = strings.NewReader(input)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOME=") && !strings.HasPrefix(kv, "PATH=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
 	}
-	return out
+	cmd.Env = append(cmd.Env, "HOME="+e.home)
+	cmd.Env = append(cmd.Env, "PATH="+e.path+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", name, err, out)
+	}
+	return string(out)
 }
+
+type status struct {
+	Captured int    `json:"captured"`
+	Index    string `json:"index"`
+	Model    string `json:"model"`
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fakeCLI 是「本机已登录模型 CLI」的假桩：--version 有输出，其余按真实提炼契约
+// 把 prompt 里的每个候选 id 都回一条事实。
+const fakeCLI = `#!/bin/sh
+case "$1" in --version) echo "1.2.3"; exit 0 ;; esac
+in=$(/bin/cat)
+ids=$(printf '%s' "$in" | grep -o 'id=[A-Za-z0-9_]*' | cut -d= -f2)
+printf '['
+first=1
+for id in $ids; do
+  [ $first -eq 1 ] || printf ','
+  first=0
+  printf '{"id":"%s","facts":["批量提炼事实"]}' "$id"
+done
+printf ']'
+`
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()
@@ -133,39 +164,44 @@ func TestE2EFullLifecycle(t *testing.T) {
 		t.Skip("install.sh 是 bash 脚本，E2E 暂覆盖 unix")
 	}
 	e := newEnv(t)
+	fakeDir := filepath.Join(e.home, "fake-bin")
+	writeFile(t, filepath.Join(fakeDir, "claude"), fakeCLI)
+	e.path = fakeDir
 
-	t.Run("01 安装（install.sh 源码构建）", func(t *testing.T) {
-		binDir := filepath.Join(e.home, "install-bin")
-		e.run(t, "install.sh", "bash",
-			filepath.Join(repoRoot, "scripts/install.sh"), "--from-source", "--dir", binDir)
-		e.bin = filepath.Join(binDir, "mem")
+	t.Run("01 构建产物与配模型", func(t *testing.T) {
+		e.build(t)
 		if _, err := os.Stat(e.bin); err != nil {
-			t.Fatalf("安装产物缺失: %v", err)
+			t.Fatalf("构建产物缺失: %v", err)
 		}
-		if out := e.runMem(t, "安装产物冒烟", "stats"); out == "" {
-			t.Fatal("安装产物 stats 无输出")
+		out := e.mem(t, "setup", "--mode", "cli")
+		if !strings.Contains(out, "批量提炼") {
+			t.Fatalf("setup 应说明模型用途，got:\n%s", out)
+		}
+		cfg := readFile(t, filepath.Join(e.home, ".v2mem", "model.json"))
+		if !strings.Contains(cfg, `"mode": "cli"`) {
+			t.Fatalf("model.json 未写入 cli 模式:\n%s", cfg)
 		}
 	})
 
-	t.Run("02 初始化（mem init 幂等 + 备份）", func(t *testing.T) {
+	t.Run("02 初始化文件管线与宿主 hooks（幂等 + 备份）", func(t *testing.T) {
 		cfgPath := filepath.Join(e.home, ".claude", "settings.json")
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		writeFile(t, cfgPath, `{"permissions":{"allow":[]}}`)
+		if err := os.Chmod(cfgPath, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		userCfg := `{"permissions":{"allow":[]}}`
-		if err := os.WriteFile(cfgPath, []byte(userCfg), 0o644); err != nil {
-			t.Fatal(err)
+		out := e.mem(t, "init", "--harness", "claude")
+		if !strings.Contains(out, "安装完成") {
+			t.Fatalf("init 未报告安装完成:\n%s", out)
 		}
-		e.runMem(t, "init", "init", "--harness", "claude")
 		cfg := readFile(t, cfgPath)
-		if !strings.Contains(cfg, "# v2mem") {
-			t.Fatal("init 未写入 v2mem 钩子")
+		if !strings.Contains(cfg, "# v2mem") || !strings.Contains(cfg, "hook --harness claude") {
+			t.Fatalf("init 未写入 v2mem 钩子:\n%s", cfg)
 		}
 		if !strings.Contains(cfg, "permissions") {
 			t.Fatal("init 不应覆盖用户已有配置")
 		}
-		e.runMem(t, "init 幂等", "init", "--harness", "claude")
 		before := strings.Count(cfg, "# v2mem")
+		e.mem(t, "init", "--harness", "claude")
 		after := strings.Count(readFile(t, cfgPath), "# v2mem")
 		if after != before {
 			t.Fatalf("init 应幂等（v2mem 标记数 %d→%d）", before, after)
@@ -173,110 +209,73 @@ func TestE2EFullLifecycle(t *testing.T) {
 		if _, err := os.Stat(cfgPath + ".v2mem.bak"); err != nil {
 			t.Fatalf("init 应生成备份 %s.v2mem.bak", cfgPath)
 		}
-	})
-
-	t.Run("03 使用（add 去重 / search / touch / stats）", func(t *testing.T) {
-		const content = "记忆库数据必须放在 ~/.v2mem，不放代码目录"
-		e.runMem(t, "add", "add", "--project", "demo", "--kind", "decision", content)
-		e.runMem(t, "add 重复", "add", "--project", "demo", "--kind", "decision", content)
-		if out := e.runMem(t, "search", "search", "记忆库"); !strings.Contains(out, content) {
-			t.Fatalf("search 未命中: %s", out)
-		}
-		hits := parseJSON[hitRow](t, e.runMem(t, "ls", "ls", "--json"))
-		if len(hits) != 1 {
-			t.Fatalf("相同内容 add 两次应去重为 1 条，got %d", len(hits))
-		}
-		e.runMem(t, "touch", "touch", hits[0].ID)
-		if out := e.runMem(t, "stats", "stats"); out == "" {
-			t.Fatal("stats 无输出")
-		}
-	})
-
-	t.Run("04 维护（gc TTL 回收 + consolidate 归并）", func(t *testing.T) {
-		e.runMem(t, "add ttl", "add", "--project", "demo", "--ttl", "1s", "这条记忆 1 秒后过期")
-		time.Sleep(1500 * time.Millisecond)
-		e.runMem(t, "gc", "gc")
-		if out := e.runMem(t, "search 过期", "search", "这条记忆"); strings.Contains(out, "1 秒后过期") {
-			t.Fatalf("TTL 过期记忆未被 gc 回收: %s", out)
-		}
-		backupDir := filepath.Join(e.home, ".v2mem", "backup")
-		entries, err := os.ReadDir(backupDir)
-		if err != nil || len(entries) == 0 {
-			t.Fatalf("gc 应生成库备份（%s）: %v", backupDir, err)
-		}
-		e.runMem(t, "add 近重复1", "add", "--project", "demo", "命令 mem consolidate 会归并相似记忆")
-		e.runMem(t, "add 近重复2", "add", "--project", "demo", "命令 mem consolidate 会归并相似记忆，真的")
-		e.runMem(t, "consolidate", "consolidate")
-		n := 0
-		for _, r := range parseJSON[hitRow](t, e.runMem(t, "ls 归并后", "ls", "--json")) {
-			if strings.Contains(r.Content, "consolidate") {
-				n++
+		for _, p := range []string{
+			filepath.Join(e.home, ".v2mem", "store", "memory.md"),
+			filepath.Join(e.home, ".v2mem", "store", "rules.md"),
+			filepath.Join(e.home, ".v2mem", "skill", "mem", "SKILL.md"),
+		} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("安装产物缺失 %s: %v", p, err)
 			}
 		}
-		if n != 1 {
-			t.Fatalf("consolidate 后应剩 1 条近重复，got %d", n)
+	})
+
+	t.Run("03 钩子注入与收尾捕获", func(t *testing.T) {
+		start := e.memWithStdin(t, "session-start", `{"hook_event_name":"SessionStart"}`,
+			"hook", "--harness", "claude", "--event", "SessionStart")
+		if !strings.Contains(start, "V2MEM_REFLECT") {
+			t.Fatalf("SessionStart 应注入反思指令:\n%s", start)
+		}
+		out := e.mem(t, "closeout", "--project", "demo", "--summary", "完成：记忆库改为文件真理源。V2MEM_REFLECT")
+		if !strings.Contains(out, "已记录收尾候选") {
+			t.Fatalf("closeout 未记录候选:\n%s", out)
+		}
+		if strings.Contains(readFile(t, filepath.Join(e.home, ".v2mem", "pending.jsonl")), "V2MEM_REFLECT") {
+			t.Fatal("候选不应保留 V2MEM_REFLECT 标记")
 		}
 	})
 
-	t.Run("05 优化（lexicon 提取 + 同义词展开生效）", func(t *testing.T) {
-		e.runMem(t, "add s1", "add", "--project", "demo", "--kind", "pitfall", "ingest 命令把 md 文件机械化搬进记忆库")
-		e.runMem(t, "add s2", "add", "--project", "demo", "--kind", "pitfall", "用 mem ingest 把文档搬进库里")
-		e.runMem(t, "add s3", "add", "--project", "demo", "--kind", "pitfall", "ingest 搬运完成后内容就在库内")
-		e.run(t, "lexicon init", e.bin, "lexicon", "init", "--db", e.db, "--project", "demo", "--terms", "搬进,ingest")
-		syn := readFile(t, filepath.Join(e.home, ".v2mem", "synonyms.txt"))
-		if !strings.Contains(syn, "[demo]") {
-			t.Fatalf("synonyms.txt 缺 [demo] 段:\n%s", syn)
+	t.Run("04 三条候选触发批量提炼并重建索引", func(t *testing.T) {
+		for i := 0; i < 2; i++ {
+			body := fmt.Sprintf(`{"hook_event_name":"Stop","session_id":"s%d","last_assistant_message":"决定：第 %d 条结论"}`, i, i)
+			e.memWithStdin(t, "stop", body, "hook", "--harness", "claude", "--event", "Stop")
 		}
-		if !strings.Contains(syn, "ingest") || !strings.Contains(syn, "搬进") {
-			t.Fatalf("词对未收录:\n%s", syn)
+		mem := readFile(t, filepath.Join(e.home, ".v2mem", "store", "memory.md"))
+		if !strings.Contains(mem, "批量提炼事实") {
+			t.Fatalf("三条候选应触发提炼并写入 memory.md:\n%s", mem)
 		}
-		out := e.runMem(t, "search 别名词", "search", "--project", "demo", "搬进")
-		if !strings.Contains(out, "ingest") {
-			t.Fatalf("别名词「搬进」应经展开命中 ingest 记忆: %s", out)
+		if _, err := os.Stat(filepath.Join(e.home, ".v2mem", "index", "mem.db")); err != nil {
+			t.Fatalf("提炼后应重建索引: %v", err)
 		}
-	})
-
-	t.Run("06 评测（gold 判据 + 用量视图）", func(t *testing.T) {
-		target := ""
-		for _, r := range parseJSONL[exportRow](t, e.runMem(t, "export", "export")) {
-			if strings.Contains(r.Content, "ingest 命令把 md 文件机械化搬进记忆库") {
-				target = r.ContentHash
-			}
-		}
-		if target == "" {
-			t.Fatal("export 中未找到目标记忆")
-		}
-		prefix := target
-		if len(prefix) > 8 {
-			prefix = prefix[:8]
-		}
-		goldPath := filepath.Join(e.home, "recall.gold.jsonl")
-		gold := fmt.Sprintf("{\"query\":\"搬进\",\"gold\":[\"%s\"]}\n", prefix)
-		if err := os.WriteFile(goldPath, []byte(gold), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		out := e.run(t, "eval recall", e.bin, "eval", "recall", "--db", e.db, "--gold", goldPath)
-		if !strings.Contains(out, "Recall@") {
-			t.Fatalf("eval recall 无 Recall 输出: %s", out)
-		}
-		if act := e.run(t, "eval activity", e.bin, "eval", "activity", "--db", e.db); act == "" {
-			t.Fatal("eval activity 无输出")
+		out := e.mem(t, "search", "批量提炼事实")
+		if !strings.Contains(out, "批量提炼事实") {
+			t.Fatalf("search 未命中新记忆:\n%s", out)
 		}
 	})
 
-	t.Run("07 卸载（uninstall 摘除且不碰用户配置）", func(t *testing.T) {
+	t.Run("05 状态面板", func(t *testing.T) {
+		raw := e.mem(t, "status", "--json")
+		var s status
+		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+			t.Fatalf("status --json 解析失败: %v\n%s", err, raw)
+		}
+		if s.Index != "ready" || s.Model != "ready" {
+			t.Fatalf("status = %+v", s)
+		}
+		if s.Captured < 3 {
+			t.Fatalf("status 沉淀计数应 ≥3，got %d", s.Captured)
+		}
+	})
+
+	t.Run("06 卸载只摘自己的钩子", func(t *testing.T) {
 		cfgPath := filepath.Join(e.home, ".claude", "settings.json")
-		e.runMem(t, "uninstall", "uninstall", "--harness", "claude")
+		e.mem(t, "uninstall", "--harness", "claude")
 		cfg := readFile(t, cfgPath)
 		if strings.Contains(cfg, "# v2mem") {
-			t.Fatalf("uninstall 后仍有 v2mem 标记: %s", cfg)
+			t.Fatalf("uninstall 后仍有 v2mem 标记:\n%s", cfg)
 		}
 		if !strings.Contains(cfg, "permissions") {
 			t.Fatal("uninstall 不应动用户自己的配置")
-		}
-		e.runMem(t, "uninstall all", "uninstall", "--all")
-		if got := readFile(t, cfgPath); strings.Contains(got, "# v2mem") {
-			t.Fatal("uninstall --all 后仍有 v2mem 标记")
 		}
 	})
 }
