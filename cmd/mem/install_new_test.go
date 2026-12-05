@@ -37,6 +37,33 @@ func TestInstallCoreCreatesStoreSkillAndPassesSmoke(t *testing.T) {
 	}
 }
 
+func TestInstallCoreInstallsHostSkill(t *testing.T) {
+	setupNewHookHome(t)
+	if err := distill.SaveModelConfig(distill.DefaultModelConfigPath(), distill.ModelConfig{
+		Mode: "api", Provider: "deepseek", Model: "deepseek-flash", APIKey: "test-key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := installCore(installOptions{Harnesses: []string{"workbuddy"}, NoGit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Hosts) != 1 || report.Hosts[0] != "workbuddy" {
+		t.Fatalf("hosts = %+v", report.Hosts)
+	}
+	hostSkill := filepath.Join(os.Getenv("HOME"), ".workbuddy", "skills", "mem", "SKILL.md")
+	if _, err := os.Stat(hostSkill); err != nil {
+		t.Fatalf("host skill missing: %v", err)
+	}
+	if len(report.MCPHosts) != 1 || report.MCPHosts[0] != "workbuddy" {
+		t.Fatalf("mcp hosts = %+v", report.MCPHosts)
+	}
+	mcpCfg, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".workbuddy", "mcp.json"))
+	if err != nil || !strings.Contains(string(mcpCfg), `"--pipeline"`) {
+		t.Fatalf("mcp config = %q err=%v", mcpCfg, err)
+	}
+}
+
 func TestInstallCoreRequiresModel(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())

@@ -18,6 +18,7 @@ import (
 )
 
 type installOptions struct {
+	Harnesses []string
 	GitRemote string
 	NoGit     bool
 	Migrate   bool
@@ -29,6 +30,8 @@ type installReport struct {
 	GitEnabled bool     `json:"git_enabled"`
 	Migrated   bool     `json:"migrated"`
 	Smoke      []string `json:"smoke"`
+	Hosts      []string `json:"hosts,omitempty"`
+	MCPHosts   []string `json:"mcp_hosts,omitempty"`
 }
 
 func installCore(opts installOptions) (installReport, error) {
@@ -42,6 +45,12 @@ func installCore(opts installOptions) (installReport, error) {
 		}
 	}
 	if err := installSkillAssets(report.SkillDir); err != nil {
+		return report, err
+	}
+	if err := installHostSkills(opts.Harnesses, &report); err != nil {
+		return report, err
+	}
+	if err := installHostMCP(opts.Harnesses, &report); err != nil {
 		return report, err
 	}
 	if _, err := rules.Install(paths.RulesPath); err != nil {
@@ -88,6 +97,80 @@ func installCore(opts installOptions) (installReport, error) {
 		return report, err
 	}
 	return report, nil
+}
+
+func installHostSkills(names []string, report *installReport) error {
+	byName := map[string]harness.Harness{}
+	for _, h := range harness.All() {
+		byName[h.Name] = h
+		for _, alias := range h.Aliases {
+			byName[alias] = h
+		}
+	}
+	for _, name := range names {
+		h, ok := byName[name]
+		if !ok {
+			return fmt.Errorf("unknown harness %q", name)
+		}
+		dir := h.SkillDir()
+		if dir == "" {
+			return fmt.Errorf("harness %q has no skill directory", name)
+		}
+		if err := installSkillAssets(filepath.Join(dir, "mem")); err != nil {
+			return err
+		}
+		report.Hosts = append(report.Hosts, h.Name)
+	}
+	return nil
+}
+
+func installHostMCP(names []string, report *installReport) error {
+	for _, name := range names {
+		switch name {
+		case "workbuddy", "work-buddy", "wb":
+			path := filepath.Join(os.Getenv("HOME"), ".workbuddy", "mcp.json")
+			if err := writeMCPJSON(path); err != nil {
+				return err
+			}
+			report.MCPHosts = append(report.MCPHosts, "workbuddy")
+		case "cursor", "cursor-ide":
+			path := filepath.Join(os.Getenv("HOME"), ".cursor", "mcp.json")
+			if err := writeMCPJSON(path); err != nil {
+				return err
+			}
+			report.MCPHosts = append(report.MCPHosts, "cursor")
+		}
+	}
+	return nil
+}
+
+func writeMCPJSON(path string) error {
+	cfg := map[string]any{}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	servers, _ := cfg["mcpServers"].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+		cfg["mcpServers"] = servers
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	servers["v2mem"] = map[string]any{"type": "stdio", "command": exe, "args": []string{"mcp", "--pipeline", "new"}}
+	data, err := jsonMarshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
 }
 
 func installSkillAssets(dest string) error {
