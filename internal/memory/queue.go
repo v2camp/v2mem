@@ -82,7 +82,9 @@ func AppendPending(path string, candidate Candidate) error {
 			ID: candidate.ID, Content: candidate.Content, Reason: EvictionOverflow,
 			Project: candidate.Project, Source: candidate.Source, CreatedAt: candidate.CreatedAt,
 		}
-		return appendEvictionLocked(filepath.Join(filepath.Dir(path), "eviction.jsonl"), record)
+		// Keep the global lock order pending -> eviction. The eviction lock
+		// serializes this read-modify-write with every AppendEviction caller.
+		return appendOverflowEviction(filepath.Join(filepath.Dir(path), "eviction.jsonl"), record)
 	}
 	pending = append(pending, candidate)
 	data, err := marshalJSONL(pending)
@@ -158,6 +160,26 @@ func AppendEviction(path string, record EvictionRecord) error {
 		return err
 	}
 	defer unlock()
+	return appendEvictionLocked(path, record)
+}
+
+// appendOverflowEviction deduplicates retried overflow candidates while holding
+// the same eviction lock used by AppendEviction. The caller holds pending's lock.
+func appendOverflowEviction(path string, record EvictionRecord) error {
+	unlock, err := lockDocument(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	records, err := readEvictionLocked(path)
+	if err != nil {
+		return err
+	}
+	for _, existing := range records {
+		if existing.ID == record.ID {
+			return nil
+		}
+	}
 	return appendEvictionLocked(path, record)
 }
 

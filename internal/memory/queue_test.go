@@ -114,6 +114,141 @@ func TestPendingOverflowEvictsNewCandidateOnly(t *testing.T) {
 	}
 }
 
+func TestPendingOverflowWaitsForEvictionLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pending.jsonl")
+	eviction := filepath.Join(dir, "eviction.jsonl")
+	fillPendingFixture(t, path)
+	unlock, err := lockDocument(eviction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- AppendPending(path, queueCandidate(500)) }()
+	select {
+	case err := <-done:
+		t.Fatalf("overflow bypassed eviction lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("overflow did not finish after eviction lock release")
+	}
+}
+
+func TestPendingOverflowConcurrentWithEvictionWriters(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pending.jsonl")
+	eviction := filepath.Join(dir, "eviction.jsonl")
+	fillPendingFixture(t, path)
+	const count = 12
+	start := make(chan struct{})
+	errs := make(chan error, count*2)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs <- AppendPending(path, queueCandidate(500+i))
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs <- AppendEviction(eviction, queueEviction(1000+i))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, err := ListEviction(eviction, EvictionFilter{})
+	if err != nil || len(records) != count*2 {
+		t.Fatalf("concurrent eviction count = %d, want %d: %v", len(records), count*2, err)
+	}
+}
+
+func TestPendingOverflowRetryIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pending.jsonl")
+	fillPendingFixture(t, path)
+	overflow := queueCandidate(500)
+	const attempts = 8
+	errs := make(chan error, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- AppendPending(path, overflow)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	records, err := ListEviction(filepath.Join(dir, "eviction.jsonl"), EvictionFilter{})
+	if err != nil || len(records) != 1 || records[0].ID != overflow.ID || records[0].Reason != EvictionOverflow {
+		t.Fatalf("retried overflow evictions = %#v, %v", records, err)
+	}
+}
+
+func TestPendingOverflowEvictionErrorsPreservePending(t *testing.T) {
+	for _, malformed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("malformed=%t", malformed), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "pending.jsonl")
+			eviction := filepath.Join(dir, "eviction.jsonl")
+			fillPendingFixture(t, path)
+			if malformed {
+				if err := os.WriteFile(eviction, []byte("{bad}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Mkdir(eviction, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := AppendPending(path, queueCandidate(500)); err == nil {
+				t.Fatal("overflow ignored eviction error")
+			}
+			pending, err := ReadPending(path)
+			if err != nil || len(pending) != pendingLimit || pending[0] != queueCandidate(0) {
+				t.Fatalf("pending changed after eviction error: len=%d, err=%v", len(pending), err)
+			}
+		})
+	}
+}
+
+func fillPendingFixture(t *testing.T, path string) {
+	t.Helper()
+	candidates := make([]Candidate, pendingLimit)
+	for i := range candidates {
+		candidates[i] = queueCandidate(i)
+	}
+	data, err := marshalJSONL(candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPendingConcurrentAppendAndConsume(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pending.jsonl")
 	const count = 40
