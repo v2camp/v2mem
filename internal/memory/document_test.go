@@ -60,27 +60,29 @@ func TestParseEmptyAndMissing(t *testing.T) {
 
 func TestParseRejectsNonCanonicalInput(t *testing.T) {
 	tests := map[string]string{
-		"unknown heading":    "# @other\n\n## 2026-12-05 · " + testID1 + "\n正文\n",
-		"leading blank":      "\n# @global\n",
-		"CRLF":               "# @global\r\n",
-		"invalid UTF-8":      string([]byte{0xff}),
-		"bad project":        "# @project:\n",
-		"reserved project":   "# @project:global\n",
-		"prefixed project":   "# @project:@global\n",
-		"space in project":   "# @project:two words\n",
-		"duplicate section":  "# @global\n\n# @global\n",
-		"entry no section":   "## 2026-12-05 · " + testID1 + "\n正文\n",
-		"bad heading":        "# @global\n\n### 2026-12-05 · " + testID1 + "\n正文\n",
-		"bad date":           "# @global\n\n## 2026-02-30 · " + testID1 + "\n正文\n",
-		"bad date format":    "# @global\n\n## 2026-2-05 · " + testID1 + "\n正文\n",
-		"bad ID":             "# @global\n\n## 2026-12-05 · mem_nope\n正文\n",
-		"unknown status":     "# @global\n\n## 2026-12-05 · " + testID1 + " · deleted\n正文\n",
-		"empty content":      "# @global\n\n## 2026-12-05 · " + testID1 + "\n",
-		"content with space": "# @global\n\n## 2026-12-05 · " + testID1 + "\n 正文\n",
-		"multiline content":  "# @global\n\n## 2026-12-05 · " + testID1 + "\n第一行\n第二行\n",
-		"extra text":         "# @global\n\n注释\n",
-		"duplicate ID":       "# @global\n\n## 2026-12-05 · " + testID1 + "\n一\n\n## 2026-12-05 · " + testID1 + "\n二\n",
-		"overlong content":   "# @global\n\n## 2026-12-05 · " + testID1 + "\n" + strings.Repeat("字", 31) + "\n",
+		"unknown heading":             "# @other\n\n## 2026-12-05 · " + testID1 + "\n正文\n",
+		"leading blank":               "\n# @global\n",
+		"CRLF":                        "# @global\r\n",
+		"invalid UTF-8":               string([]byte{0xff}),
+		"bad project":                 "# @project:\n",
+		"reserved project":            "# @project:global\n",
+		"prefixed project":            "# @project:@global\n",
+		"space in project":            "# @project:two words\n",
+		"duplicate section":           "# @global\n\n# @global\n",
+		"entry no section":            "## 2026-12-05 · " + testID1 + "\n正文\n",
+		"entry after global heading":  "# @global\n## 2026-12-05 · " + testID1 + "\n正文\n",
+		"entry after project heading": "# @global\n\n# @project:v2mem\n## 2026-12-05 · " + testID1 + "\n正文\n",
+		"bad heading":                 "# @global\n\n### 2026-12-05 · " + testID1 + "\n正文\n",
+		"bad date":                    "# @global\n\n## 2026-02-30 · " + testID1 + "\n正文\n",
+		"bad date format":             "# @global\n\n## 2026-2-05 · " + testID1 + "\n正文\n",
+		"bad ID":                      "# @global\n\n## 2026-12-05 · mem_nope\n正文\n",
+		"unknown status":              "# @global\n\n## 2026-12-05 · " + testID1 + " · deleted\n正文\n",
+		"empty content":               "# @global\n\n## 2026-12-05 · " + testID1 + "\n",
+		"content with space":          "# @global\n\n## 2026-12-05 · " + testID1 + "\n 正文\n",
+		"multiline content":           "# @global\n\n## 2026-12-05 · " + testID1 + "\n第一行\n第二行\n",
+		"extra text":                  "# @global\n\n注释\n",
+		"duplicate ID":                "# @global\n\n## 2026-12-05 · " + testID1 + "\n一\n\n## 2026-12-05 · " + testID1 + "\n二\n",
+		"overlong content":            "# @global\n\n## 2026-12-05 · " + testID1 + "\n" + strings.Repeat("字", 31) + "\n",
 	}
 	for name, input := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -164,6 +166,35 @@ func TestRenderRejectsInvalidDocument(t *testing.T) {
 	}
 	if data, err := Render(Document{}); err != nil || len(data) != 0 {
 		t.Fatalf("empty Render = %q, %v", data, err)
+	}
+}
+
+func TestContentSurroundingWhitespaceIsRejectedEverywhere(t *testing.T) {
+	for _, content := range []string{" 正文", "正文 ", "\t正文", "正文\u3000"} {
+		t.Run(fmt.Sprintf("%q", content), func(t *testing.T) {
+			doc := Document{Entries: []Entry{{ID: testID1, Project: "global", Date: "2026-12-05", Content: content}}}
+			if err := ValidateContent(content); err == nil {
+				t.Error("ValidateContent succeeded, want surrounding-whitespace error")
+			}
+			if _, err := Render(doc); err == nil {
+				t.Error("Render succeeded, want surrounding-whitespace error")
+			}
+			path := writeFixture(t, "# @global\n\n## 2026-12-05 · "+testID1+"\n原文\n")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteAtomic(path, doc); err == nil {
+				t.Error("WriteAtomic succeeded, want surrounding-whitespace error")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Fatalf("invalid content changed original: %q -> %q", before, after)
+			}
+		})
 	}
 }
 

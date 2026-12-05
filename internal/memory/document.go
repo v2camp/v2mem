@@ -84,7 +84,11 @@ func parse(data []byte) (Document, error) {
 			return Document{}, fmt.Errorf("line %d: duplicate section %q", i+1, heading)
 		}
 		seenProjects[project] = true
+		headingLine := i + 1
 		i++
+		if i < len(lines) && lines[i] != "" {
+			return Document{}, fmt.Errorf("line %d: expected a blank line after section heading", headingLine)
+		}
 		for i < len(lines) {
 			if lines[i] == "" {
 				i++
@@ -131,9 +135,6 @@ func parseEntry(lines []string, i *int, project string) (Entry, error) {
 		if err := ValidateContent(entry.Content); err != nil {
 			return Entry{}, fmt.Errorf("line %d: %w", *i+1, err)
 		}
-		if strings.TrimSpace(entry.Content) != entry.Content {
-			return Entry{}, fmt.Errorf("line %d: content has surrounding whitespace", *i+1)
-		}
 		*i++
 	}
 	if err := validateEntry(entry); err != nil {
@@ -145,7 +146,8 @@ func parseEntry(lines []string, i *int, project string) (Entry, error) {
 	return entry, nil
 }
 
-// ValidateContent rejects empty, multiline, non-UTF-8, and overlong content.
+// ValidateContent rejects empty, multiline, non-UTF-8, surrounding-whitespace,
+// and overlong content.
 // The limit counts Unicode code points, including punctuation and emoji.
 func ValidateContent(content string) error {
 	if content == "" {
@@ -156,6 +158,9 @@ func ValidateContent(content string) error {
 	}
 	if strings.ContainsAny(content, "\r\n") {
 		return errors.New("content must be a single line")
+	}
+	if strings.TrimSpace(content) != content {
+		return errors.New("content must not have surrounding whitespace")
 	}
 	if n := utf8.RuneCountInString(content); n > maxContentRunes {
 		return fmt.Errorf("content has %d runes, maximum is %d", n, maxContentRunes)
