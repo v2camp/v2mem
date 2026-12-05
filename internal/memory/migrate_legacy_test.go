@@ -320,10 +320,7 @@ func TestMigrateLegacyEvictionCapacityPreflightHasNoPartialWrites(t *testing.T) 
 		{id: "long-1", project: "alpha", content: strings.Repeat("长", 31), created: 1700000000},
 		{id: "long-2", project: "alpha", content: strings.Repeat("短", 31), created: 1700000001},
 	})
-	beforeSourceDir, err := os.ReadDir(filepath.Dir(dbPath))
-	if err != nil {
-		t.Fatal(err)
-	}
+	beforeBackups := migrationBackupArtifacts(t, filepath.Dir(dbPath))
 	for attempt := 0; attempt < 2; attempt++ {
 		_, err := MigrateLegacy(dbPath, store, nil)
 		if err == nil || !strings.Contains(err.Error(), "501") || !strings.Contains(err.Error(), "500") {
@@ -334,9 +331,9 @@ func TestMigrateLegacyEvictionCapacityPreflightHasNoPartialWrites(t *testing.T) 
 		if string(beforeMemory) != string(afterMemory) || string(beforeEviction) != string(afterEviction) {
 			t.Fatalf("attempt %d: capacity failure partially wrote outputs", attempt)
 		}
-		afterSourceDir, err := os.ReadDir(filepath.Dir(dbPath))
-		if err != nil || len(afterSourceDir) != len(beforeSourceDir) {
-			t.Fatalf("attempt %d: capacity failure wrote a backup: entries=%d err=%v", attempt, len(afterSourceDir), err)
+		afterBackups := migrationBackupArtifacts(t, filepath.Dir(dbPath))
+		if len(afterBackups) != len(beforeBackups) {
+			t.Fatalf("attempt %d: capacity failure left backup artifacts: %v", attempt, afterBackups)
 		}
 	}
 	records, err := ListEviction(evictionPath, EvictionFilter{})
@@ -361,6 +358,155 @@ func TestAppendMigrationEvictionsPreflightsCapacity(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("capacity preflight trimmed or modified existing records")
 	}
+}
+
+func TestAppendMigrationEvictionsRechecksBeforeFinalizingBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "eviction.jsonl")
+	for i := 0; i < evictionLimit; i++ {
+		if err := AppendEviction(path, queueEviction(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(dir, "backup-finalized")
+	finalize := func() error {
+		return os.WriteFile(marker, []byte("finalized"), 0o600)
+	}
+	err := appendMigrationEvictionsWithFinalize(path, []EvictionRecord{queueEviction(999)}, finalize)
+	if err == nil || !strings.Contains(err.Error(), "501") {
+		t.Fatalf("expected locked capacity error, got %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backup finalized before locked capacity recheck: %v", err)
+	}
+	successPath := filepath.Join(dir, "success.jsonl")
+	if err := appendMigrationEvictionsWithFinalize(successPath, []EvictionRecord{queueEviction(1000)}, finalize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("backup not finalized after successful recheck: %v", err)
+	}
+}
+
+func TestBackupLegacyDBCreatesFinalizedConsistentCopy(t *testing.T) {
+	dbPath := makeLegacyDB(t, []legacyRow{{id: "source", project: "alpha", content: "备份内容", created: 1700000000}})
+	backup, err := backupLegacyDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(backup) != filepath.Dir(dbPath) {
+		t.Fatalf("backup must live beside the source: %s", backup)
+	}
+	info, err := os.Stat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup permissions = %o, want 600", info.Mode().Perm())
+	}
+	db, err := sql.Open("sqlite", "file:"+backup+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var content string
+	if err := db.QueryRow(`SELECT content FROM memories WHERE id = 'source'`).Scan(&content); err != nil || content != "备份内容" {
+		t.Fatalf("backup content = %q err=%v", content, err)
+	}
+}
+
+func TestLegacyBackupHelpersRejectInvalidPaths(t *testing.T) {
+	if _, err := createLegacyBackup(filepath.Join(t.TempDir(), "missing.db")); err == nil {
+		t.Fatal("missing source must fail")
+	}
+	temp := filepath.Join(t.TempDir(), "backup.tmp")
+	if err := os.WriteFile(temp, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(t.TempDir(), "missing", "mem.db")
+	if _, err := finalizeLegacyBackup(temp, missingDir); err == nil {
+		t.Fatal("missing destination directory must fail")
+	}
+}
+
+func TestMigrateLegacyReadsOnlyConsistentBackup(t *testing.T) {
+	long := strings.Repeat("需要拆分的旧记忆", 5)
+	dbPath := makeLegacyDB(t, []legacyRow{
+		{id: "long", project: "alpha", content: long, created: 1700000000},
+		{id: "short", project: "alpha", content: "备份时的原始内容", created: 1700000001},
+	})
+	store := t.TempDir()
+	report, err := MigrateLegacy(dbPath, store, func(string) ([]string, error) {
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		if _, err := db.Exec(`UPDATE memories SET content = '扫描后的实时修改' WHERE id = 'short';
+			INSERT INTO memories (id, content, project, created_at, updated_at, last_seen_at, origin_device)
+			VALUES ('late', '扫描后新增的行', 'alpha', 1700000002, 1700000002, 1700000002, 'test')`); err != nil {
+			return nil, err
+		}
+		return []string{"拆分事实一", "拆分事实二"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SourceRows != 2 || report.Migrated != 3 {
+		t.Fatalf("migration did not use the backup snapshot: %+v", report)
+	}
+	doc, err := Parse(filepath.Join(store, "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range doc.Entries {
+		if entry.Content == "扫描后的实时修改" || entry.Content == "扫描后新增的行" {
+			t.Fatalf("live write leaked into migration: %+v", entry)
+		}
+	}
+	backup, err := sql.Open("sqlite", "file:"+report.BackupPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var content string
+	if err := backup.QueryRow(`SELECT content FROM memories WHERE id = 'short'`).Scan(&content); err != nil || content != "备份时的原始内容" {
+		t.Fatalf("backup differs from migrated snapshot: %q %v", content, err)
+	}
+	var late int
+	if err := backup.QueryRow(`SELECT COUNT(*) FROM memories WHERE id = 'late'`).Scan(&late); err != nil || late != 0 {
+		t.Fatalf("backup contains post-snapshot row: count=%d err=%v", late, err)
+	}
+}
+
+func TestMigrateLegacyReadFailureCleansTemporaryBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "broken.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE memories (id TEXT, content TEXT, project TEXT, created_at INTEGER, expires_at INTEGER, superseded_by TEXT, review_state TEXT);
+		INSERT INTO memories (id) VALUES (NULL)`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MigrateLegacy(path, t.TempDir(), nil); err == nil {
+		t.Fatal("expected legacy row scan error")
+	}
+	if artifacts := migrationBackupArtifacts(t, dir); len(artifacts) != 0 {
+		t.Fatalf("temporary backup leaked after read failure: %v", artifacts)
+	}
+}
+
+func migrationBackupArtifacts(t *testing.T, dir string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, ".mem.pre-migration-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
 }
 
 func TestMigrateLegacyBackupBeforeOutputsAndNeverDeletesSource(t *testing.T) {

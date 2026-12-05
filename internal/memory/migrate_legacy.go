@@ -53,7 +53,30 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 	if samePath(dbPath, memoryPath) {
 		return report, errors.New("legacy database must differ from memory.md")
 	}
-	rows, err := readLegacyMemories(dbPath)
+	// A real migration serializes the whole operation. The backup is the
+	// snapshot every decision is based on, so a live write between backup and
+	// read cannot leak into the migrated document.
+	sourcePath := dbPath
+	var unlock func()
+	var err error
+	if !opts.DryRun {
+		unlock, err = lockDocument(filepath.Join(storeDir, ".migration.lock"))
+		if err != nil {
+			return report, err
+		}
+		defer unlock()
+		sourcePath, err = createLegacyBackup(dbPath)
+		if err != nil {
+			return report, err
+		}
+	}
+	backupFinalized := false
+	defer func() {
+		if sourcePath != dbPath && !backupFinalized {
+			_ = os.Remove(sourcePath)
+		}
+	}()
+	rows, err := readLegacyMemories(sourcePath)
 	if err != nil {
 		return report, err
 	}
@@ -180,19 +203,24 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 	if opts.DryRun {
 		return report, nil
 	}
-	// Only create the consistent backup after the complete plan, including
-	// eviction capacity, has passed preflight.
-	report.BackupPath, err = backupLegacyDB(dbPath)
-	if err != nil {
-		return report, err
-	}
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
 		return report, err
 	}
+	finalize := func() error {
+		finalPath, err := finalizeLegacyBackup(sourcePath, dbPath)
+		if err != nil {
+			return err
+		}
+		report.BackupPath = finalPath
+		backupFinalized = true
+		return nil
+	}
 	if len(newEvictions) > 0 {
-		if err := appendMigrationEvictions(evictionPath, newEvictions); err != nil {
+		if err := appendMigrationEvictionsWithFinalize(evictionPath, newEvictions, finalize); err != nil {
 			return report, err
 		}
+	} else if err := finalize(); err != nil {
+		return report, err
 	}
 	if len(patch.Upsert) > 0 {
 		if _, err := ApplyPatch(memoryPath, patch); err != nil {
@@ -282,22 +310,48 @@ func legacyHasColumn(db *sql.DB, column string) (bool, error) {
 	return false, rows.Err()
 }
 
+// backupLegacyDB creates a finalized consistent backup. It is kept for tests
+// and one-shot callers; migration itself uses createLegacyBackup + finalize.
 func backupLegacyDB(path string) (string, error) {
+	temp, err := createLegacyBackup(path)
+	if err != nil {
+		return "", err
+	}
+	final, err := finalizeLegacyBackup(temp, path)
+	if err != nil {
+		_ = os.Remove(temp)
+		return "", err
+	}
+	return final, nil
+}
+
+func createLegacyBackup(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(abs)
-	backup := filepath.Join(dir, ".mem.pre-migration-"+time.Now().UTC().Format("20060102T150405.000000000")+".db")
-	file, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	info, err := os.Stat(abs)
 	if err != nil {
 		return "", err
 	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("legacy database must be a regular file")
+	}
+	dir := filepath.Dir(abs)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, ".mem.pre-migration-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	temp := file.Name()
 	if err := file.Close(); err != nil {
+		_ = os.Remove(temp)
 		return "", err
 	}
 	// VACUUM INTO requires a non-existent destination.
-	if err := os.Remove(backup); err != nil {
+	if err := os.Remove(temp); err != nil {
 		return "", err
 	}
 	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String() + "?mode=ro"
@@ -309,16 +363,38 @@ func backupLegacyDB(path string) (string, error) {
 	db.SetMaxOpenConns(1)
 	// mode=ro guarantees the source cannot change; query_only must stay off
 	// because SQLite implements VACUUM INTO as a write to the destination.
-	if _, err := db.Exec(`VACUUM INTO ?`, backup); err != nil {
+	if _, err := db.Exec(`VACUUM INTO ?`, temp); err != nil {
+		_ = os.Remove(temp)
 		return "", fmt.Errorf("backup legacy database: %w", err)
 	}
-	if err := os.Chmod(backup, 0o600); err != nil {
+	if err := os.Chmod(temp, 0o600); err != nil {
+		_ = os.Remove(temp)
 		return "", err
 	}
-	return backup, nil
+	return temp, nil
+}
+
+func finalizeLegacyBackup(temp, dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	final := filepath.Join(filepath.Dir(abs), ".mem.pre-migration-"+time.Now().UTC().Format("20060102T150405.000000000")+".db")
+	if err := os.Rename(temp, final); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(final, 0o600); err != nil {
+		_ = os.Remove(final)
+		return "", err
+	}
+	return final, nil
 }
 
 func appendMigrationEvictions(path string, additions []EvictionRecord) error {
+	return appendMigrationEvictionsWithFinalize(path, additions, nil)
+}
+
+func appendMigrationEvictionsWithFinalize(path string, additions []EvictionRecord, finalize func() error) error {
 	unlock, err := lockDocument(path)
 	if err != nil {
 		return err
@@ -330,6 +406,11 @@ func appendMigrationEvictions(path string, additions []EvictionRecord) error {
 	}
 	if _, err := checkEvictionCapacity(records, additions); err != nil {
 		return err
+	}
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			return err
+		}
 	}
 	seen := make(map[string]bool, len(records))
 	for _, record := range records {
