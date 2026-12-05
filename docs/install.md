@@ -7,6 +7,12 @@
 - 构建、测试、覆盖率、发版：见 [`DEVELOPER.md`](./DEVELOPER.md)。
 - 日常命令与 MCP 片段：见 [`README.md`](../README.md)。
 
+## 0. 新文件管线（过渡期）
+
+`mem init --pipeline new` 安装文件真理源核心：`~/.v2mem/store/`、内置 Skill、规则文件、派生索引目录与可选 Git 远端。它跑四项冒烟：Skill 可读、MCP 单工具可列、Hook 可注入、模型可用。模型优先复用 Harness CLI，否则先跑 `mem setup`。
+
+`mem hook --pipeline new` 与 `mem mcp --pipeline new` 已可运行；默认仍为 `legacy`，完整切换与旧代码清理在 refactor 收口任务完成。
+
 ## 1. 原则与接入分层
 
 > 1. **不绕过宿主面板**：接入 = 产出合规配置 + 引导用户在宿主面板确认启用。

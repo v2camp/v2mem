@@ -110,8 +110,26 @@ func cmdInit(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "只显示将写入的内容，不落盘")
 	command := fs.String("command", "", "覆盖 hook 命令（默认用当前二进制的绝对路径）")
 	file := fs.String("file", "", "覆盖目标文件路径")
+	pipeline := fs.String("pipeline", "legacy", "legacy|new；new 安装文件真理源核心")
+	gitRemote := fs.String("git-remote", "", "可选：为 store/ 配置私有 Git 远端")
+	noGit := fs.Bool("no-git", false, "不配置 Git 同步")
+	migrate := fs.Bool("migrate", false, "安装后迁移 ~/.v2mem/mem.db")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *pipeline == "new" {
+		report, err := installCore(installOptions{GitRemote: *gitRemote, NoGit: *noGit, Migrate: *migrate})
+		if err != nil {
+			return err
+		}
+		if c.json {
+			return printJSON(report)
+		}
+		fmt.Printf("安装完成：store=%s skill=%s smoke=%s\n", report.StoreDir, report.SkillDir, strings.Join(report.Smoke, "/"))
+		return nil
+	}
+	if *pipeline != "legacy" {
+		return fmt.Errorf("未知 --pipeline %q（可选 legacy|new）", *pipeline)
 	}
 	switch *scope {
 	case "auto", "global", "project", "instruction":
