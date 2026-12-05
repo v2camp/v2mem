@@ -44,10 +44,29 @@ func cmdSync(args []string) error {
 	backupDir := fs.String("backup-dir", "", "备份目录（默认 <库目录>/backup）")
 	abort := fs.Bool("abort", false, "中止进行中的冲突合并并复原到 pull 前（不做同步）")
 	noPush := fs.Bool("no-push", false, "只合并不推送（调试/测试用）")
+	files := fs.Bool("files", false, "同步 store/ 的 memory.md 与 rules.md（新文件管线）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	pos := fs.Args()
+	if *files {
+		if len(pos) == 0 {
+			return errors.New("缺少远端仓库，用法: mem sync --files <remote-url> [分支]")
+		}
+		if len(pos) > 1 {
+			*branch = pos[1]
+		}
+		report, err := SyncStore(pos[0], *branch, true, !*noPush, nil)
+		if c.json {
+			if printErr := printJSON(report); printErr != nil {
+				return printErr
+			}
+		} else {
+			fmt.Printf("文件同步：committed=%v pushed=%v conflicts=%d paused=%v skipped=%v\n",
+				report.Committed, report.Pushed, report.Conflicts, report.Paused, report.Skipped)
+		}
+		return err
+	}
 
 	if *abort {
 		rem := ""
