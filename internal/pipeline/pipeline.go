@@ -42,6 +42,20 @@ type Report struct {
 	Processed int
 	Adopted   int
 	Evicted   int
+	// Reasons counts evictions by reason. Callers need the breakdown to tell
+	// "model judged it worthless" apart from "the model was down".
+	Reasons map[string]int
+	// ModelFailed marks a batch lost to an unavailable or unparsable model,
+	// as opposed to candidates the model deliberately rejected.
+	ModelFailed bool
+}
+
+// addReason records one eviction reason on the report.
+func (r *Report) addReason(reason string) {
+	if r.Reasons == nil {
+		r.Reasons = make(map[string]int, 4)
+	}
+	r.Reasons[reason]++
 }
 
 func ShouldTrigger(pendingCount int, oldest, now time.Time, cfg Config) bool {
@@ -107,14 +121,18 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 	}
 	var patch memory.Patch
 	var evictions []memory.EvictionRecord
+	evict := func(candidate memory.Candidate, reason string) {
+		evictions = append(evictions, evictionFor(candidate, reason))
+		report.addReason(reason)
+	}
 	for _, candidate := range pending {
 		set, ok := byID[candidate.ID]
 		if !ok {
-			evictions = append(evictions, evictionFor(candidate, memory.EvictionMissingCandidate))
+			evict(candidate, memory.EvictionMissingCandidate)
 			continue
 		}
 		if len(set.Facts) == 0 {
-			evictions = append(evictions, evictionFor(candidate, memory.EvictionLowValue))
+			evict(candidate, memory.EvictionLowValue)
 			continue
 		}
 		valid := true
@@ -126,7 +144,7 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 			}
 		}
 		if !valid {
-			evictions = append(evictions, evictionFor(candidate, memory.EvictionInvalidOutput))
+			evict(candidate, memory.EvictionInvalidOutput)
 			continue
 		}
 		date := candidateDate(candidate)
@@ -173,11 +191,13 @@ func finishWithEvictions(report Report, input Input, pending []memory.Candidate,
 		if err := memory.AppendEviction(input.EvictionPath, evictionFor(candidate, reason)); err != nil {
 			return report, err
 		}
+		report.addReason(reason)
 	}
 	if err := memory.ConsumePending(input.PendingPath, candidateIDs(pending)); err != nil {
 		return report, err
 	}
 	report.Evicted = len(pending)
+	report.ModelFailed = true
 	return report, nil
 }
 

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+
+	"github.com/v2camp/v2mem/internal/memory"
 )
 
 // cmdSync 只同步 store/ 里的 memory.md 与 rules.md。
@@ -32,8 +34,10 @@ func cmdSync(args []string) error {
 	}
 	report, err := SyncStore(pos[0], *branch, true, !*noPush, resolver)
 	if err != nil {
+		recordMetric(memory.Metric{SyncPauses: 1})
 		return err
 	}
+	recordSyncMetric(report)
 	if *jsonOut {
 		return printJSON(report)
 	}
@@ -44,4 +48,26 @@ func cmdSync(args []string) error {
 	fmt.Printf("提交 %v ｜ 冲突 %d ｜ 推送 %v ｜ 暂停 %v\n",
 		report.Committed, report.Conflicts, report.Pushed, report.Paused)
 	return nil
+}
+
+// recordSyncMetric persists one sync outcome so multi-machine convergence is
+// observable instead of inferred from git history.
+func recordSyncMetric(report SyncReport) {
+	if report.Skipped {
+		return
+	}
+	metric := memory.Metric{}
+	if report.Paused {
+		metric.SyncPauses = 1
+	}
+	if report.Conflicts > 0 {
+		metric.SyncConflicts = report.Conflicts
+	}
+	if report.Pushed {
+		metric.SyncSuccesses = 1
+	}
+	if metric.SyncPauses == 0 && metric.SyncConflicts == 0 && metric.SyncSuccesses == 0 {
+		return
+	}
+	recordMetric(metric)
 }

@@ -44,7 +44,10 @@ func cmdMigrate(args []string) error {
 		}
 		splitter = legacyModelSplitter(cfg)
 	}
-	report, err := memory.MigrateLegacyWithOptions(*dbPath, *storeDir, splitter, memory.LegacyMigrationOptions{DryRun: *dryRun})
+	report, err := memory.MigrateLegacyWithOptions(*dbPath, *storeDir, splitter, memory.LegacyMigrationOptions{
+		DryRun:       *dryRun,
+		EvictionPath: defaultNewHookPaths().EvictionPath,
+	})
 	if err != nil {
 		return err
 	}

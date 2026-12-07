@@ -21,6 +21,7 @@ github.com/v2camp/v2mem/internal/harness	93	96
 github.com/v2camp/v2mem/internal/memory	92	95
 github.com/v2camp/v2mem/internal/index	90	95
 github.com/v2camp/v2mem/internal/rules	91	95
+github.com/v2camp/v2mem/internal/observe	90	95
 github.com/v2camp/v2mem/internal/pipeline	89	92
 github.com/v2camp/v2mem/cmd/mem	81	85
 TOTAL	86	88

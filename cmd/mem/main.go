@@ -26,6 +26,7 @@ const usageText = `v2mem (mem) — 本地文件记忆库
   mem harness [--json]              只读诊断：各宿主接入层级与配置落点
   mem search "<查询>" [选项]        检索已定记忆（中文单字+双字，BM25）
   mem status [--json|--line]        沉淀/命中/淘汰/索引/模型/同步状态
+  mem observe [--week YYYY-Www]     按周观测：准入/加工/记忆/丢弃/读侧/同步健康度 + 明细抽样
   mem sync <远端url> [分支]         store/ 跨设备 git 同步（冲突由模型辅助）
   mem migrate [选项]                一次性迁移旧 SQLite memories 到 memory.md
   mem closeout [--summary ...]      记录一次任务收尾候选（供批量提炼）
@@ -53,6 +54,11 @@ search 选项:
   --project <p>     限定工程（默认不限）
   --scope <s>       current=项目+全局；global=只要全局；all=跨工程（默认 all）
 
+observe 选项:
+  --week <id>       ISO 周标识 YYYY-Www（默认当前周）
+  --samples <n>     记忆与丢弃区各展示条数（默认 20，上限 20）
+  --json            JSON 输出（供 LLM 解析）
+
 sync 选项:
   --no-push         只合并不推送（调试/测试用）
   --no-ai           冲突时不调用模型，直接失败保留现场
@@ -79,7 +85,7 @@ hook 选项:
 //
 // 单一出处：usage 文本、指引护栏、以及任何需要枚举子命令的地方都从这里取。
 var knownSubcommands = []string{
-	"init", "setup", "hook", "mcp", "search", "status", "harness",
+	"init", "setup", "hook", "mcp", "search", "status", "observe", "harness",
 	"sync", "migrate", "uninstall", "closeout", "help",
 }
 
@@ -153,6 +159,8 @@ func dispatch(args []string) error {
 		err = cmdSearch(args[1:])
 	case "status":
 		err = cmdStatus(args[1:])
+	case "observe":
+		err = cmdObserve(args[1:])
 	case "sync":
 		err = cmdSync(args[1:])
 	case "migrate":

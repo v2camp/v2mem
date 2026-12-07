@@ -34,9 +34,29 @@ func runPipelineIfReady() {
 	paths := defaultNewHookPaths()
 	ctx, cancel := context.WithTimeout(context.Background(), pipelineTimeout)
 	defer cancel()
-	if _, err := runPipeline(ctx, paths, fallback, time.Now(), pipeline.Config{}); err != nil {
+	report, err := runPipeline(ctx, paths, fallback, time.Now(), pipeline.Config{})
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "v2mem pipeline:", err)
+		return
 	}
+	recordPipelineMetric(report)
+}
+
+// recordPipelineMetric persists one batch outcome. Without this the加工/丢弃
+// halves of the chain stay invisible: only capture counters were ever written.
+func recordPipelineMetric(report pipeline.Report) {
+	if !report.Triggered {
+		return
+	}
+	metric := memory.Metric{
+		Distilled:       report.Adopted,
+		Evicted:         report.Evicted,
+		EvictionReasons: report.Reasons,
+	}
+	if report.ModelFailed {
+		metric.ModelFailures = 1
+	}
+	recordMetric(metric)
 }
 
 // runPipeline 是可测形态：先按 pending 数量与等待时长判断是否触发，
