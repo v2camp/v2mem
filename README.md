@@ -127,6 +127,7 @@ GUI 宿主不继承 shell 的 PATH，建议 `command` 写绝对路径。
 | `mem mcp` | MCP server（stdio，唯一工具 `mem`） |
 | `mem search "<查询>"` | 检索；`--limit` / `--project` / `--scope current\|global\|all` / `--json` |
 | `mem status [--json\|--line]` | 沉淀 / 命中 / 淘汰 / 索引 / 模型 / 同步 |
+| `mem observe [--week YYYY-Www]` | 按周观测：准入 / 加工 / 记忆 / 丢弃 / 读侧 / 同步健康度 + 记忆与丢弃区抽样（各 ≤20 条） |
 | `mem sync <远端> [分支]` | 同步 `store/` 的 `memory.md` 与 `rules.md`；冲突由模型合并，失败则暂停保留现场 |
 | `mem migrate [--dry-run]` | 旧 SQLite 一次性迁移到 `memory.md`（只读旧库并备份） |
 | `mem closeout [--summary ...]` | 记录一次任务收尾候选 |

@@ -151,7 +151,7 @@ func TestMigrateCommandDryRunDoesNotCallModelOrWrite(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(home, ".v2mem", "store", "memory.md"),
-		filepath.Join(home, ".v2mem", "store", "eviction.jsonl"),
+		filepath.Join(home, ".v2mem", "eviction.jsonl"),
 		filepath.Join(home, ".v2mem", "index", "mem.db"),
 	} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -195,7 +195,7 @@ func TestMigrateCommandMalformedModelOutputEvictsOriginal(t *testing.T) {
 	if report.Migrated != 1 || report.Unsplittable != 1 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	records, err := memory.ListEviction(filepath.Join(home, ".v2mem", "store", "eviction.jsonl"), memory.EvictionFilter{Reason: memory.EvictionUnsplittable})
+	records, err := memory.ListEviction(filepath.Join(home, ".v2mem", "eviction.jsonl"), memory.EvictionFilter{Reason: memory.EvictionUnsplittable})
 	if err != nil || len(records) != 1 || !strings.Contains(records[0].Content, "需要模型拆分") {
 		t.Fatalf("original legacy row not evicted: %+v %v", records, err)
 	}
@@ -260,7 +260,7 @@ func TestMigrateCommandUsesModelAndReportsUnsplittableWhenUnavailable(t *testing
 	if report.Migrated != 1 || report.Unsplittable != 1 || report.BackupPath == "" {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	records, err := memory.ListEviction(filepath.Join(home, ".v2mem", "store", "eviction.jsonl"), memory.EvictionFilter{Reason: memory.EvictionUnsplittable})
+	records, err := memory.ListEviction(filepath.Join(home, ".v2mem", "eviction.jsonl"), memory.EvictionFilter{Reason: memory.EvictionUnsplittable})
 	if err != nil || len(records) != 1 {
 		t.Fatalf("missing unsplittable eviction: %+v %v", records, err)
 	}

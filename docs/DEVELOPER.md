@@ -48,6 +48,7 @@ cmd/mem/
   memory_apply.go     批量修改/删除正式记忆
   mcp.go / mcp_new.go MCP stdio；唯一工具 mem + 8 个 action
   search.go / panel.go / harness.go   检索、状态、宿主诊断
+  observe.go          按周观测：全链路健康度 + 记忆/丢弃抽样（只读）
   sync.go / sync_store.go             仅同步 memory.md 与 rules.md
   migrate.go          旧 SQLite 一次性迁移
   uninstall.go        只摘 # v2mem 条目
@@ -59,6 +60,7 @@ internal/
   harness/            12 个宿主注册表（纯数据）
   distill/            CLI 探测与 API 报文（只负责调模型）
   eval/               评测指标（纯函数）
+  observe/            周观测：ISO 周聚合、六段健康度、丢弃原因分布、过程数据体量
   scrub/              密钥/敏感信息打码
 test/
   e2e/                黑盒生命周期（build tag e2e）
@@ -80,6 +82,7 @@ test/
 | `internal/index` | 90% | 95% |
 | `internal/pipeline` | 89% | 92% |
 | `internal/distill` | 88% | 92% |
+| `internal/observe` | 90% | 95% |
 | `cmd/mem` | 81% | 85% |
 | **整体** | **86%** | **88%** |
 

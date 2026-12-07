@@ -32,6 +32,12 @@ type MigrationReport struct {
 // LegacyMigrationOptions controls the optional non-writing preview.
 type LegacyMigrationOptions struct {
 	DryRun bool
+	// EvictionPath overrides where unsplittable rows are queued. The runtime
+	// keeps the eviction queue outside store/ (it is a local-only artifact and
+	// must never be synced), so callers that know the real runtime path must
+	// pass it; otherwise discards would land in the synced Git repository and
+	// stay invisible to `mem eviction` and to weekly observation.
+	EvictionPath string
 }
 
 // MigrateLegacy merges live rows from a legacy SQLite memories table into the
@@ -93,7 +99,10 @@ func MigrateLegacyWithOptions(dbPath, storeDir string, splitter func(string) ([]
 		seenContent[contentKey(entry.Project, entry.Content)] = true
 		seenIDs[entry.ID] = true
 	}
-	evictionPath := filepath.Join(storeDir, "eviction.jsonl")
+	evictionPath := strings.TrimSpace(opts.EvictionPath)
+	if evictionPath == "" {
+		evictionPath = filepath.Join(storeDir, "eviction.jsonl")
+	}
 	evictions, err := ListEviction(evictionPath, EvictionFilter{})
 	if err != nil {
 		return report, err

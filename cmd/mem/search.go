@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/v2camp/v2mem/internal/index"
+	"github.com/v2camp/v2mem/internal/memory"
 )
 
 // cmdSearch 是唯一的人工检索入口：读派生索引，不碰 memory.md。
@@ -42,6 +43,7 @@ func cmdSearch(args []string) error {
 	if err != nil {
 		return err
 	}
+	recordSearchMetric(len(hits))
 	if *jsonOut {
 		return printJSON(hits)
 	}
@@ -52,4 +54,14 @@ func cmdSearch(args []string) error {
 		fmt.Printf("%s\t[%s]\t%s\n", hit.ID, hit.Project, hit.Content)
 	}
 	return nil
+}
+
+// recordSearchMetric counts one retrieval and whether it produced any hit.
+// An empty result is a real signal — it means the query found nothing useful.
+func recordSearchMetric(hits int) {
+	metric := memory.Metric{Searches: 1}
+	if hits > 0 {
+		metric.EffectiveHits = 1
+	}
+	recordMetric(metric)
 }

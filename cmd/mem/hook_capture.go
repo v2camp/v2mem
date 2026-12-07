@@ -138,6 +138,9 @@ func injectNewContext(paths newHookPaths, project, query string, maxChars int) (
 	if err != nil {
 		return "", err
 	}
+	// Injection is the main read path; without this counter the read side of
+	// the chain would only reflect manual `mem search` calls.
+	recordSearchMetric(len(hits))
 	if len(hits) == 0 {
 		return "", nil
 	}
