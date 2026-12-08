@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,5 +95,43 @@ func TestDeepNoFallbackIsWarning(t *testing.T) {
 	}
 	if st.Fallback.Configured {
 		t.Fatalf("fallback should be unconfigured: %+v", st.Fallback)
+	}
+}
+
+// primary 根本没探测过时不能下模型结论：配置缺失归快检，深检保持沉默。
+func TestDeepPrimaryUnconfiguredHasNoBlocking(t *testing.T) {
+	ok := func(context.Context, string) (string, error) {
+		return `[{"id":"setup","facts":[]}]`, nil
+	}
+	st, _ := Deep(context.Background(), DeepOptions{
+		Model:    distill.ModelConfig{Mode: "cli", CLI: "codebuddy"},
+		Fallback: ok,
+	}, time.Now())
+	if len(st.Report.Blocking) != 0 {
+		t.Fatalf("blocking = %+v", st.Report.Blocking)
+	}
+	if st.Primary.Configured {
+		t.Fatalf("primary should be unconfigured: %+v", st.Primary)
+	}
+}
+
+// 错误文本落盘前必须脱敏并截断：状态文件会被 --json 与复核脚本转发出去。
+func TestDeepRedactsAndTruncatesError(t *testing.T) {
+	const apiKey = "sk-test-secret-key"
+	leaky := func(context.Context, string) (string, error) {
+		return "", errors.New(strings.Repeat("x", 250) + " " + apiKey)
+	}
+	st, _ := Deep(context.Background(), DeepOptions{
+		Model:   distill.ModelConfig{Mode: "api", Provider: "deepseek", APIKey: apiKey},
+		Primary: leaky,
+	}, time.Now())
+	if st.Primary.OK {
+		t.Fatalf("primary should fail: %+v", st.Primary)
+	}
+	if runes := []rune(st.Primary.Error); len(runes) > 200 {
+		t.Fatalf("error has %d runes: %q", len(runes), st.Primary.Error)
+	}
+	if strings.Contains(st.Primary.Error, apiKey) {
+		t.Fatalf("error leaks api key: %q", st.Primary.Error)
 	}
 }

@@ -43,11 +43,7 @@ func Deep(ctx context.Context, opt DeepOptions, now time.Time) (State, error) {
 		// 关闭模型是用户的明确选择：不探测，也不假装 primary/fallback 可用。
 		st.Primary.Configured = false
 		st.Fallback.Configured = false
-		st.Report.Blocking = append(st.Report.Blocking, Finding{
-			Code:       codeModelOff,
-			Detail:     "model.json 的 mode=off，模型已关闭",
-			Suggestion: "确认是否有意关闭；要恢复跑 mem setup --mode cli",
-		})
+		st.Report.add(&st.Report.Blocking, codeModelOff, "model.json 的 mode=off，模型已关闭")
 		st.Report.Suggestions = collectSuggestions(st.Report)
 		return st, nil
 	}
