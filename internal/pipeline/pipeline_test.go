@@ -236,6 +236,66 @@ func TestPipelineHelpersHandleFallbacksAndBadDates(t *testing.T) {
 	}
 }
 
+func TestRunProcessesOnlyWindowAndLeavesRest(t *testing.T) {
+	dir := t.TempDir()
+	path := seedPending(t, dir, "甲", "乙", "丙", "丁")
+	stub := &stubCompleter{reply: `[{"id":"cand-a","facts":["一"]},{"id":"cand-b","facts":["二"]}]`}
+	report, err := Run(context.Background(), Config{WindowCandidates: 2}, Input{
+		PendingPath: path, MemoryPath: filepath.Join(dir, "memory.md"),
+		EvictionPath: filepath.Join(dir, "eviction.jsonl"), Completer: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Processed != 2 || report.Skipped != 2 {
+		t.Fatalf("report = %+v", report)
+	}
+	left, _ := memory.ReadPending(path)
+	if len(left) != 2 {
+		t.Fatalf("remaining = %d, want 2", len(left))
+	}
+}
+
+func TestRunTimeoutLeavesWindowPending(t *testing.T) {
+	dir := t.TempDir()
+	path := seedPending(t, dir, "甲", "乙")
+	stub := &stubCompleter{err: context.DeadlineExceeded}
+	report, err := Run(context.Background(), Config{WindowCandidates: 2, BatchSize: 2}, Input{
+		PendingPath: path, MemoryPath: filepath.Join(dir, "memory.md"),
+		EvictionPath: filepath.Join(dir, "eviction.jsonl"), Completer: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.TimedOut || report.Evicted != 0 || report.ModelFailed {
+		t.Fatalf("report = %+v", report)
+	}
+	left, _ := memory.ReadPending(path)
+	if len(left) != 2 {
+		t.Fatalf("timeout must keep pending, got %d", len(left))
+	}
+}
+
+func TestRunAuthErrorEvictsOnlyWindow(t *testing.T) {
+	dir := t.TempDir()
+	path := seedPending(t, dir, "甲", "乙", "丙")
+	stub := &stubCompleter{err: errors.New("Authentication required")}
+	report, err := Run(context.Background(), Config{WindowCandidates: 2}, Input{
+		PendingPath: path, MemoryPath: filepath.Join(dir, "memory.md"),
+		EvictionPath: filepath.Join(dir, "eviction.jsonl"), Completer: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Evicted != 2 || !report.ModelFailed || report.TimedOut {
+		t.Fatalf("report = %+v", report)
+	}
+	left, _ := memory.ReadPending(path)
+	if len(left) != 1 {
+		t.Fatalf("remaining = %d, want 1", len(left))
+	}
+}
+
 func TestRunBelowThresholdDoesNothing(t *testing.T) {
 	dir := t.TempDir()
 	pending := seedPending(t, dir, "候选一")
