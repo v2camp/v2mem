@@ -64,7 +64,7 @@ ln -sf "$PWD/bin/mem" "$(go env GOPATH)/bin/mem"
 ```bash
 mem search "记忆库 数据"          # 检索已定记忆
 mem search --scope current "构建"  # 当前工程 + 全局
-mem status                        # 沉淀 / 命中 / 淘汰 / 索引 / 模型 / 同步
+mem status                        # 六项计数 + 健康摘要（阻断 / 提示）
 mem closeout --summary "完成：把旧库迁到文件真理源"
 mem harness --json                # 12 个宿主的接入层级与配置落点
 ```
@@ -87,8 +87,8 @@ mem harness --json                # 12 个宿主的接入层级与配置落点
 
 事件分工：
 
-- `SessionStart`：注入反思约定 + 最近 3 条相关记忆，并机会性触发一次待处理提炼；
-- `UserPromptSubmit` / `PreCompact`：按 query 检索当前工程 + 全局，最多 3 条；
+- `SessionStart`：注入反思约定 + 一行健康摘要 + 最近 3 条相关记忆，并机会性触发一次待处理提炼；
+- `UserPromptSubmit` / `PreCompact`：按 query 检索当前工程 + 全局，最多 3 条；本会话内异步深检的阻断结论补投一次；
 - `PostToolUse` / `Stop` / `SessionEnd`：只落候选，不写正式记忆；
 - 回复里出现 `V2MEM_REFLECT` 时，该条收尾文本以 `closeout` 来源入库候选。
 
@@ -126,7 +126,7 @@ GUI 宿主不继承 shell 的 PATH，建议 `command` 写绝对路径。
 | `mem hook` | 宿主钩子入口（读 stdin JSON，stdout 输出注入内容） |
 | `mem mcp` | MCP server（stdio，唯一工具 `mem`） |
 | `mem search "<查询>"` | 检索；`--limit` / `--project` / `--scope current\|global\|all` / `--json` |
-| `mem status [--json\|--line]` | 沉淀 / 命中 / 淘汰 / 索引 / 模型 / 同步 |
+| `mem status [--json\|--line\|--deep]` | 六项计数 + 健康摘要；`--deep` 真实探测 primary/fallback |
 | `mem observe [--week YYYY-Www]` | 按周观测：准入 / 加工 / 记忆 / 丢弃 / 读侧 / 同步健康度 + 记忆与丢弃区抽样（各 ≤20 条） |
 | `mem sync <远端> [分支]` | 同步 `store/` 的 `memory.md` 与 `rules.md`；冲突由模型合并，失败则暂停保留现场 |
 | `mem migrate [--dry-run]` | 旧 SQLite 一次性迁移到 `memory.md`（只读旧库并备份） |
