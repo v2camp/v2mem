@@ -1,12 +1,15 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/v2camp/v2mem/internal/index"
 	"github.com/v2camp/v2mem/internal/memory"
@@ -270,9 +273,76 @@ func TestRunTimeoutLeavesWindowPending(t *testing.T) {
 	if !report.TimedOut || report.Evicted != 0 || report.ModelFailed {
 		t.Fatalf("report = %+v", report)
 	}
+	if report.Processed != 2 || stub.calls != 1 {
+		t.Fatalf("processed = %d calls = %d", report.Processed, stub.calls)
+	}
 	left, _ := memory.ReadPending(path)
 	if len(left) != 2 {
 		t.Fatalf("timeout must keep pending, got %d", len(left))
+	}
+}
+
+// A production CLI/ollama timeout arrives as a plain error string, so the
+// pipeline must also inspect the context instead of only the error chain.
+func TestRunTimeoutDetectedFromContext(t *testing.T) {
+	dir := t.TempDir()
+	path := seedPending(t, dir, "甲", "乙")
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	stub := &stubCompleter{err: errors.New("signal: killed")}
+	report, err := Run(ctx, Config{WindowCandidates: 2, BatchSize: 2}, Input{
+		PendingPath: path, MemoryPath: filepath.Join(dir, "memory.md"),
+		EvictionPath: filepath.Join(dir, "eviction.jsonl"), Completer: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.TimedOut || report.Evicted != 0 || report.ModelFailed {
+		t.Fatalf("report = %+v", report)
+	}
+	left, _ := memory.ReadPending(path)
+	if len(left) != 2 {
+		t.Fatalf("context timeout must keep pending, got %d", len(left))
+	}
+}
+
+// pendingFirstLineChars returns the rune count of the file's first raw line,
+// including its trailing LF, matching memory.ReadPendingWindow's budget.
+func pendingFirstLineChars(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.IndexByte(data, '\n')
+	if i < 0 {
+		t.Fatalf("pending file must end lines with LF: %q", data)
+	}
+	return utf8.RuneCountInString(string(data[:i+1]))
+}
+
+func TestRunRespectsCharWindow(t *testing.T) {
+	dir := t.TempDir()
+	path := seedPending(t, dir, "甲", "乙")
+	stub := &stubCompleter{reply: `[{"id":"cand-a","facts":["一"]}]`}
+	report, err := Run(context.Background(), Config{
+		BatchSize: 2, WindowChars: pendingFirstLineChars(t, path), WindowCandidates: 500,
+	}, Input{
+		PendingPath: path, MemoryPath: filepath.Join(dir, "memory.md"),
+		EvictionPath: filepath.Join(dir, "eviction.jsonl"), Completer: stub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Processed != 1 || report.Skipped != 1 {
+		t.Fatalf("report = %+v", report)
+	}
+	if strings.Contains(stub.prompt, "cand-b") {
+		t.Fatalf("prompt must not contain the second candidate: %s", stub.prompt)
+	}
+	left, _ := memory.ReadPending(path)
+	if len(left) != 1 || left[0].ID != "cand-b" {
+		t.Fatalf("remaining = %+v, want cand-b only", left)
 	}
 }
 
@@ -289,6 +359,9 @@ func TestRunAuthErrorEvictsOnlyWindow(t *testing.T) {
 	}
 	if report.Evicted != 2 || !report.ModelFailed || report.TimedOut {
 		t.Fatalf("report = %+v", report)
+	}
+	if report.Reasons[memory.EvictionModelDown] != 2 {
+		t.Fatalf("reasons = %+v", report.Reasons)
 	}
 	left, _ := memory.ReadPending(path)
 	if len(left) != 1 {

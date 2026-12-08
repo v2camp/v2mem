@@ -131,7 +131,9 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 	raw, err := input.Completer.Complete(ctx, buildPrompt(pending, input.Project, input.Context))
 	if err != nil {
 		// A timeout is a lost attempt, not a verdict: keep the window pending.
-		if errors.Is(err, context.DeadlineExceeded) {
+		// CLI and ollama completers flatten ctx.Err() into a plain string, so
+		// the error chain alone cannot prove a deadline was hit.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			report.TimedOut = true
 			return report, nil
 		}
