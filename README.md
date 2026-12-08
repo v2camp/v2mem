@@ -88,7 +88,8 @@ mem harness --json                # 12 个宿主的接入层级与配置落点
 事件分工：
 
 - `SessionStart`：注入反思约定 + 一行健康摘要 + 最近 3 条相关记忆，并机会性触发一次待处理提炼；
-- `UserPromptSubmit` / `PreCompact`：按 query 检索当前工程 + 全局，最多 3 条；本会话内异步深检的阻断结论补投一次；
+- `UserPromptSubmit`：按 query 检索当前工程 + 全局，最多 3 条；本会话内异步深检的阻断结论补投一次；
+- `PreCompact`：按 query 检索当前工程 + 全局，最多 3 条；
 - `PostToolUse` / `Stop` / `SessionEnd`：只落候选，不写正式记忆；
 - 回复里出现 `V2MEM_REFLECT` 时，该条收尾文本以 `closeout` 来源入库候选。
 

@@ -156,16 +156,17 @@ Hook(Stop/PostToolUse/SessionEnd)
 
 | | 快检（钩子、`mem status`） | 深检（`mem status --deep`） |
 |:---|:---|:---|
-| 何时跑 | SessionStart 每会话一次，以及每次 `mem status` | 钩子按每日条件后台拉起；`mem setup` 与手工 `--deep` |
-| 允许的动作 | 只读本地文件：`model.json`、`memory.md`、pending、索引、metrics、健康状态 | 用真实 prompt 探测 primary（30s）与 fallback（15s），并把结论写状态文件 |
+| 何时跑 | SessionStart 每会话一次，以及每次 `mem status` | 只有两条路径：手工 `mem status --deep`，或钩子按每日条件后台拉起 `mem status --deep --quiet` |
+| 允许的动作 | 只读本地文件：`model.json`、`memory.md`、pending、`pipeline-state.json`（连续超时）、索引、metrics、健康状态 | 用真实 prompt 探测 primary（30s）与 fallback（15s），并把结论写状态文件 |
 | 模型结论 | 新鲜的深检结论优先；没有则按本地配置推断 —— 只判断「CLI 是否在 PATH」，不猜登录态 | 探测本身：输出必须能过 `ParseFacts` 契约才算可用 |
 
 - **阻断 / 提示之分**：阻断是链路已断（模型不可用或关闭、未配置模型、`memory.md` 不可读、索引缺失、
   记忆为空、候选队列满或严重逾期）；提示是可继续但有隐患（未配 fallback、primary 失败但 fallback 正常、
   连续超时、候选 3 天未提炼、7 天 0 命中、深检过期）。
-- **状态文件**：`~/.v2mem/health-state.json`（0600，原子替换）保存最近一次深检；超过 7 天即过期，
-  过期后模型类阻断降级为提示 —— 不让一次旧结论永久卡住用户。`~/.v2mem/health/session.json`
-  只记本会话起点与「补投是否已发」，保证同一结论在一轮会话里只说一次。
+- **状态文件**：`~/.v2mem/health-state.json`（0600，原子替换）只由深检写入；超过 7 天即过期，
+  过期后这份结论整份作废，快检回落到 `model.json` 的本地推断 —— 旧结论不会永久卡住用户，
+  但本地配置本身有问题时仍然阻断。`mem setup` 只探测模型，不写这个文件，因此也不会清除 `deep_stale`。
+  `~/.v2mem/health/session.json` 只记本会话起点与「补投是否已发」，保证同一结论在一轮会话里只说一次。
 - **每日语义**：本地日期变化、距上次深检满 24h、`model.json` 被改过、或上次为阻断已过 1h 时，
   钩子用 `health.lock`（10 分钟 TTL）挑一个会话后台跑 `mem status --deep --quiet`；钩子不等它，
   结论由下一次快检读到。

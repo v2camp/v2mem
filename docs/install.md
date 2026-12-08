@@ -204,7 +204,7 @@ rm -rf ~/.v2mem
 |:---|:---|
 | `mem init` 报"未检测到可用模型" | 先 `mem setup`；或 `mem setup --mode api` |
 | 钩子没有任何输出 | `mem harness` 确认落点；`mem init --dry-run` 看命令是否绝对路径；宿主面板是否启用 |
-| 检索总是空 | `mem status` 看「健康」是否报索引缺失；索引是否 `ready`；`memory.md` 是否有条目；引擎是否只注入了 3 条 |
+| 检索总是空 | `mem status --deep` 看是否报 `index_missing`（索引文件缺失）；默认面板只给计数与第一条建议，不列条目；再查索引是否 `ready`、`memory.md` 是否有条目、引擎是否只注入了 3 条 |
 | 候选一直不进正式记忆 | 未满 3 条且未等满 2 小时；或模型不可用（看 `eviction.jsonl` 的 `model_unavailable`） |
 | `mem sync` 暂停 | 冲突未被模型解决；看 `git -C ~/.v2mem/store status`，处理后重跑 |
 | WorkBuddy 不调用 MCP | 连接器页未信任；`command` 需要绝对路径 |
