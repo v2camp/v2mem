@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 
 	"github.com/v2camp/v2mem/internal/distill"
@@ -46,12 +47,39 @@ func (f Fallback) Complete(ctx context.Context, prompt string) (string, error) {
 	return "", errors.New("no model completer configured")
 }
 
+// ResolvePrimaryCLI 决定判定/蒸馏走哪个本机 CLI。唯一实现点：
+//   - mode=off 一律不选（关掉模型来源就该停止一切外发）；
+//   - 配置了 CLI 且本机真能起（exec.LookPath 成功）就用它——这是用户显式选择；
+//   - 否则退回 ProbeAll() 的第一名（白名单顺序即优先级）；
+//   - 一个都没有 → false，调用方按「无模型」处理。
+//
+// 为什么不直接 ProbeAll()[0]：配置里写了 cli=codebuddy 却在装了 claude 的机器上
+// 静默改用 claude，会让归因与用户预期同时错位。
+func ResolvePrimaryCLI(cfg distill.ModelConfig) (string, bool) {
+	if cfg.Mode == "off" {
+		return "", false
+	}
+	if name := strings.TrimSpace(cfg.CLI); name != "" {
+		if _, err := exec.LookPath(name); err == nil {
+			return name, true
+		}
+	}
+	names := distill.ProbeAll()
+	if len(names) == 0 {
+		return "", false
+	}
+	return names[0], true
+}
+
 // NewFallbackFromConfig builds Harness CLI -> LLM API fallback from model.json.
 // It does not call either provider; PromptCompleter only resolves configuration.
+// mode=off 返回零值 Fallback：Primary/Secondary 都空，Complete 直接报错。
 func NewFallbackFromConfig(cfg distill.ModelConfig) Fallback {
 	var f Fallback
-	if names := distill.ProbeAll(); len(names) > 0 {
-		name := names[0]
+	if cfg.Mode == "off" {
+		return f
+	}
+	if name, ok := ResolvePrimaryCLI(cfg); ok {
 		tag := distill.VersionTag(name)
 		if complete, _, err := distill.PromptCompleter(distill.Options{CLI: name, ModelTag: tag}); err == nil {
 			f.Primary = completerFunc(complete)

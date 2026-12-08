@@ -3,11 +3,54 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/v2camp/v2mem/internal/distill"
 )
+
+func TestResolvePrimaryCLIPrefersConfiguredCLI(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"codebuddy", "claude"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	got, ok := ResolvePrimaryCLI(distill.ModelConfig{Mode: "cli", CLI: "claude"})
+	if !ok || got != "claude" {
+		t.Fatalf("got %q ok=%v", got, ok)
+	}
+	// codebuddy 在 ProbeAll 白名单里排在 claude 之后：配置了它就必须优先用配置值。
+	if got, ok := ResolvePrimaryCLI(distill.ModelConfig{Mode: "cli", CLI: "codebuddy"}); !ok || got != "codebuddy" {
+		t.Fatalf("configured codebuddy: got %q ok=%v", got, ok)
+	}
+	// 配置的 CLI 不在 PATH 时退回 ProbeAll 的第一名，而不是当作没有模型。
+	if got, ok := ResolvePrimaryCLI(distill.ModelConfig{Mode: "cli", CLI: "not-installed-cli"}); !ok || got != "claude" {
+		t.Fatalf("fallback to probe: got %q ok=%v", got, ok)
+	}
+	// mode=off 一律不解析 primary，哪怕 PATH 里有可用 CLI。
+	if got, ok := ResolvePrimaryCLI(distill.ModelConfig{Mode: "off", CLI: "claude"}); ok || got != "" {
+		t.Fatalf("mode=off: got %q ok=%v", got, ok)
+	}
+}
+
+func TestNewFallbackFromConfigOffHasNoCompleters(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\necho '[]'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	f := NewFallbackFromConfig(distill.ModelConfig{Mode: "off"})
+	if f.Primary != nil || f.Secondary != nil {
+		t.Fatalf("mode=off must build no completer, got primary=%v secondary=%v", f.Primary, f.Secondary)
+	}
+	if _, err := f.Complete(context.Background(), "x"); err == nil {
+		t.Fatal("mode=off must not call any model")
+	}
+}
 
 func testModelConfig() distill.ModelConfig {
 	return distill.ModelConfig{Mode: "api", Provider: "deepseek", Model: "deepseek-flash", APIKey: "test-key"}
