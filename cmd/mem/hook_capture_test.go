@@ -45,6 +45,10 @@ func TestNewHookSessionStartInjectsReflectionAndRecentMemories(t *testing.T) {
 	if !strings.Contains(out, "本项目使用 Go") || !strings.Contains(out, "默认关闭 CGO") {
 		t.Fatalf("missing recent memories: %q", out)
 	}
+	// 会话标记是 UserPromptSubmit 一次性补投的基线，缺了它异步结论永远投不出来。
+	if _, err := os.Stat(paths.HealthSessionPath); err != nil {
+		t.Fatalf("SessionStart 必须写下会话标记: %v", err)
+	}
 }
 
 func TestCaptureNewObservationDropsProcessWithoutPendingOrEviction(t *testing.T) {
