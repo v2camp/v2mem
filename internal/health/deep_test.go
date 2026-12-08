@@ -116,10 +116,13 @@ func TestDeepPrimaryUnconfiguredHasNoBlocking(t *testing.T) {
 }
 
 // 错误文本落盘前必须脱敏并截断：状态文件会被 --json 与复核脚本转发出去。
+//
+// key 刻意放在最前面：截断只会砍掉尾部，只有这样 [redacted] 必须由脱敏
+// 产生，删掉 safeError 里的替换这一步用例才会失败。
 func TestDeepRedactsAndTruncatesError(t *testing.T) {
 	const apiKey = "sk-test-secret-key"
 	leaky := func(context.Context, string) (string, error) {
-		return "", errors.New(strings.Repeat("x", 250) + " " + apiKey)
+		return "", errors.New(apiKey + " " + strings.Repeat("x", 250))
 	}
 	st, _ := Deep(context.Background(), DeepOptions{
 		Model:   distill.ModelConfig{Mode: "api", Provider: "deepseek", APIKey: apiKey},
@@ -133,5 +136,8 @@ func TestDeepRedactsAndTruncatesError(t *testing.T) {
 	}
 	if strings.Contains(st.Primary.Error, apiKey) {
 		t.Fatalf("error leaks api key: %q", st.Primary.Error)
+	}
+	if !strings.Contains(st.Primary.Error, "[redacted]") {
+		t.Fatalf("error missing redaction placeholder: %q", st.Primary.Error)
 	}
 }
