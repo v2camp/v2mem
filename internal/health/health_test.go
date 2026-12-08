@@ -528,3 +528,70 @@ func TestLineFallsBackToCodeForUnknownFinding(t *testing.T) {
 		t.Fatalf("line = %q", line)
 	}
 }
+
+// 调用方没给索引位置时，索引状态是未知而不是缺失：两条依赖索引的规则都要闭嘴。
+func TestFastIgnoresEmptyIndexPath(t *testing.T) {
+	p := newHealthPaths(t)
+	p.IndexPath = ""
+	writeModel(t, p.ModelPath, distill.ModelConfig{Mode: "api", Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-test"})
+	writeMemory(t, p.MemoryPath, "项目规则")
+	writeMetrics(t, p.MetricsDir, memory.Metric{Searches: 3})
+	r := Fast(p, time.Now())
+	if hasFinding(r.Blocking, "index_missing") || hasFinding(r.Warnings, "zero_hits") {
+		t.Fatalf("empty IndexPath invented a finding: blocking=%v warnings=%v", codes(r.Blocking), codes(r.Warnings))
+	}
+	if hasFinding(r.Blocking, "memory_empty") {
+		t.Fatalf("memory_empty with a non-empty library: %v", codes(r.Blocking))
+	}
+}
+
+// mode=off 时期写入的状态没有 primary 探测结果；用户改了 model.json 之后，
+// 这份仍然「新鲜」的状态不能反过来断言模型不可用。
+func TestFastIgnoresUnconfiguredStatePrimary(t *testing.T) {
+	p := newHealthPaths(t)
+	writeModel(t, p.ModelPath, distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
+	writeState(t, p.StatePath, State{
+		Version: 1,
+		Report:  Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary: ProbeResult{Configured: false, OK: false, Error: "not probed"},
+	})
+	r := Fast(p, time.Now())
+	if hasFinding(r.Blocking, "model_unusable") {
+		t.Fatalf("unconfigured primary produced model_unusable: %v", codes(r.Blocking))
+	}
+	if r.Stale {
+		t.Fatal("state is fresh; must not be stale")
+	}
+}
+
+func TestFastIgnoresUnconfiguredStatePrimaryFallback(t *testing.T) {
+	p := newHealthPaths(t)
+	writeModel(t, p.ModelPath, distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
+	writeState(t, p.StatePath, State{
+		Version:  1,
+		Report:   Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary:  ProbeResult{Configured: false},
+		Fallback: ProbeResult{Configured: true, OK: true},
+	})
+	r := Fast(p, time.Now())
+	if hasFinding(r.Blocking, "model_unusable") || hasFinding(r.Warnings, "primary_failed_fallback_ok") {
+		t.Fatalf("blocking=%v warnings=%v", codes(r.Blocking), codes(r.Warnings))
+	}
+}
+
+func TestFastMissingModelFileDetail(t *testing.T) {
+	p := newHealthPaths(t)
+	r := Fast(p, time.Now())
+	var detail string
+	for _, f := range r.Blocking {
+		if f.Code == "no_model_config" {
+			detail = f.Detail
+		}
+	}
+	if !strings.Contains(detail, "未配置模型来源") {
+		t.Fatalf("detail = %q, want 未配置模型来源", detail)
+	}
+	if strings.Contains(detail, "mode=api") {
+		t.Fatalf("missing model.json described as a broken api config: %q", detail)
+	}
+}

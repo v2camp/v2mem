@@ -123,6 +123,7 @@ func Fast(p Paths, now time.Time) Report {
 	}
 
 	cfg, cfgErr := distill.LoadModelConfig(p.ModelPath)
+	modelPresent := modelFileExists(p.ModelPath)
 	st, stErr := LoadState(p.StatePath)
 	stale := stErr != nil || !freshAt(st.Report.CheckedAt, now)
 	if stale {
@@ -141,7 +142,7 @@ func Fast(p Paths, now time.Time) Report {
 	case !stale:
 		modelFromState(&r, st)
 	default:
-		modelFromConfig(&r, cfg)
+		modelFromConfig(&r, cfg, p.ModelPath, modelPresent)
 	}
 
 	dataOut(&r, p, now)
@@ -159,7 +160,14 @@ func (r *Report) add(dst *[]Finding, code, format string, args ...any) {
 
 // modelFromState 用新鲜深检的结论说话。规则与 spec 一致：
 // primary 失败且 fallback 未配置或也失败才算不可用。
+//
+// Primary.Configured 是必查项：mode=off 时期写入的状态里 primary 根本没被探测过，
+// 用户之后改了 model.json，这份「新鲜但没有 primary」的状态不能拿来断言模型坏了。
+// 没有结论就不下结论，交给下一次深检。
 func modelFromState(r *Report, st State) {
+	if !st.Primary.Configured {
+		return
+	}
 	if st.Primary.OK {
 		if !st.Fallback.Configured {
 			r.add(&r.Warnings, codeNoFallback, "primary（%s）可用，但未配置 API fallback", orUnknown(st.Primary.Source))
@@ -181,7 +189,11 @@ func modelFromState(r *Report, st State) {
 
 // modelFromConfig 在没有新鲜深检时的本地推断。它不猜登录态：
 // CLI 在 PATH 上只说明「可执行」，是否已登录由深检回答。
-func modelFromConfig(r *Report, cfg distill.ModelConfig) {
+//
+// present 表示 model.json 是否真的存在：LoadModelConfig 的零值契约把「没有文件」
+// 与「文件里什么都没写」都归一成零值配置，但两者的建议文案不同 —— 前者是没配模型，
+// 后者是配了但缺字段。
+func modelFromConfig(r *Report, cfg distill.ModelConfig, modelPath string, present bool) {
 	if cfg.Mode == "cli" {
 		cli := strings.TrimSpace(cfg.CLI)
 		if cliOnPath(cli) {
@@ -194,12 +206,16 @@ func modelFromConfig(r *Report, cfg distill.ModelConfig) {
 		r.add(&r.Blocking, codeNoModelConfig, "mode=cli 但 CLI %q 不在 PATH，且未配置 API fallback", cli)
 		return
 	}
+	if !present {
+		r.add(&r.Blocking, codeNoModelConfig, "未配置模型来源：%s 不存在，也没有 provider/api_key", filepath.Base(modelPath))
+		return
+	}
 	if strings.TrimSpace(cfg.Provider) == "" {
-		r.add(&r.Blocking, codeNoModelConfig, "mode=api 但未配置 provider")
+		r.add(&r.Blocking, codeNoModelConfig, "model.json 的 mode=api 但未配置 provider")
 		return
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
-		r.add(&r.Blocking, codeNoModelConfig, "mode=api 但未配置 api_key（provider=%s）", cfg.Provider)
+		r.add(&r.Blocking, codeNoModelConfig, "model.json 的 mode=api 但未配置 api_key（provider=%s）", cfg.Provider)
 	}
 }
 
@@ -209,6 +225,16 @@ func cliOnPath(name string) bool {
 	}
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+// modelFileExists 区分「没有 model.json」与「model.json 存在但缺字段」。
+// LoadModelConfig 对两者都返回零值配置 + nil error，单看配置判断不出来。
+func modelFileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // apiFallback 返回配置好的 API fallback 描述。没有 key 的 fallback 起不来，
@@ -236,15 +262,18 @@ func dataOut(r *Report, p Paths, now time.Time) {
 			evicted += m.Evicted
 		}
 	}
-	indexReady := indexOnDisk(p.IndexPath)
+	// IndexPath 为空表示调用方没有提供索引位置：此时既不能断言「索引缺失」，
+	// 也不能断言「索引 ready」，两条依赖索引的规则都跳过（宁可不说，不可说错）。
+	indexChecked := p.IndexPath != ""
+	indexReady := indexChecked && indexOnDisk(p.IndexPath)
 
 	if lib.readable {
 		switch {
 		case lib.active == 0 && searches > 0 && evicted > 0:
 			r.add(&r.Blocking, codeMemoryEmpty, "memory.md 无有效条目，近 7 天有 %d 次淘汰、%d 次检索", evicted, searches)
-		case lib.active > 0 && searches > 0 && !indexReady:
+		case indexChecked && lib.active > 0 && searches > 0 && !indexReady:
 			r.add(&r.Blocking, codeIndexMissing, "近 7 天有 %d 次检索，但索引文件缺失", searches)
-		case lib.active > 0 && searches > 0 && hits == 0:
+		case indexChecked && lib.active > 0 && searches > 0 && hits == 0:
 			r.add(&r.Warnings, codeZeroHits, "近 7 天 %d 次检索、0 次有效命中", searches)
 		}
 	}
