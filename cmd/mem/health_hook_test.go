@@ -25,11 +25,26 @@ func writeModel(t *testing.T, path string, cfg distill.ModelConfig) {
 }
 
 // writeHealthState 写最近一次深检结论，供快检与钩子读取。
+//
+// Primary{Configured:true, OK:false} 是真实深检一定带上的探测元数据：
+// 没有它，快检不知道模型被探过，就会退回本地配置推断，model_* 阻断无从产生。
 func writeHealthState(t *testing.T, paths newHookPaths, report health.Report) {
 	t.Helper()
-	if err := health.SaveState(paths.HealthStatePath, health.State{Report: report}); err != nil {
+	st := health.State{
+		Report:  report,
+		Primary: health.ProbeResult{Source: "cli", Configured: true, OK: false, Error: "probe failed"},
+	}
+	if err := health.SaveState(paths.HealthStatePath, st); err != nil {
 		t.Fatalf("write health state: %v", err)
 	}
+}
+
+// stubSpawn 把深检拉起换成永远成功的小进程，并保证用例结束后还原。
+func stubSpawn(t *testing.T) {
+	t.Helper()
+	old := spawnDeep
+	spawnDeep = func(string, ...string) *exec.Cmd { return exec.Command("true") }
+	t.Cleanup(func() { spawnDeep = old })
 }
 
 // seedSessionMarker 模拟 SessionStart 在本会话开头写下的标记。
@@ -51,6 +66,7 @@ func seedSessionMarker(t *testing.T, paths newHookPaths, sessionID string, start
 
 func TestSessionStartInjectsHealthWithoutMemoryHits(t *testing.T) {
 	paths := setupNewHookHome(t)
+	stubSpawn(t)
 	writeModel(t, distill.DefaultModelConfigPath(), distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
 	writeHealthState(t, paths, health.Report{CheckedAt: time.Now(), Blocking: []health.Finding{
 		{Code: "model_unusable", Suggestion: "终端运行 codebuddy 后 /login"},
@@ -66,6 +82,7 @@ func TestSessionStartInjectsHealthWithoutMemoryHits(t *testing.T) {
 
 func TestSessionStartKeepsHealthLineWhenBudgetTight(t *testing.T) {
 	paths := setupNewHookHome(t)
+	stubSpawn(t)
 	writeModel(t, distill.DefaultModelConfigPath(), distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
 	writeHealthState(t, paths, health.Report{CheckedAt: time.Now(), Blocking: []health.Finding{
 		{Code: "model_unusable", Suggestion: "终端运行 codebuddy 后 /login"},
@@ -106,6 +123,33 @@ func TestPromptSubmitSurfacesAsyncResultOnce(t *testing.T) {
 	}
 	if strings.Contains(second, "v2mem 健康") {
 		t.Fatalf("second must not repeat: %q", second)
+	}
+}
+
+func TestPromptSubmitWithoutSessionIDDoesNotSurface(t *testing.T) {
+	paths := setupNewHookHome(t)
+	writeModel(t, distill.DefaultModelConfigPath(), distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
+	seedSessionMarker(t, paths, "s1", time.Now().Add(-time.Minute))
+	writeHealthState(t, paths, health.Report{CheckedAt: time.Now(), Blocking: []health.Finding{
+		{Code: "model_unusable"},
+	}})
+	out, _ := handleNewHook(hookInput{EventName: "UserPromptSubmit", Prompt: "你好"}, harness.EventPromptSubmit, "demo", defaultHookBudget)
+	if strings.Contains(out, "v2mem 健康") {
+		t.Fatalf("no session id must not surface: %q", out)
+	}
+}
+
+func TestComposePromptContextTruncatesToBudget(t *testing.T) {
+	line := "v2mem 健康 阻断1：模型不可用"
+	out := composePromptContext(line, strings.Repeat("命中", 100), runeLen(line)+10)
+	if runeLen(out) > runeLen(line)+10 {
+		t.Fatalf("over budget: %d", runeLen(out))
+	}
+	if !strings.HasPrefix(out, line) {
+		t.Fatalf("health line must stay first: %q", out)
+	}
+	if got := composePromptContext(line, "x", runeLen(line)+2); got != line {
+		t.Fatalf("zero budget must drop text, got %q", got)
 	}
 }
 

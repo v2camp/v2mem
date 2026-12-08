@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -34,38 +33,18 @@ const (
 // nowFunc 便于测试把「现在」固定住。
 var nowFunc = time.Now
 
-// spawnDeep 是包内变量，测试据此注入 stub，避免单测真的拉起子进程。
-//
-// go test 的可执行文件就是 mem 自己：真按 os.Executable() 拉起，会把整个
-// 测试套件再跑一遍。因此测试二进制里返回 nil 表示「不拉起」，生产二进制
-// 没有 -test.* 标志，守卫不生效。
+// spawnDeep 是包内变量，只为测试可替换：生产行为就是 exec.Command。
+// 测试用它注入 stub，避免 go test 的可执行文件（就是 mem 自己）被真的拉起、
+// 把整个测试套件再跑一遍。
 var spawnDeep = func(name string, args ...string) *exec.Cmd {
-	if flag.CommandLine.Lookup("test.v") != nil {
-		return nil
-	}
 	return exec.Command(name, args...)
 }
 
 // healthLine 是 SessionStart / UserPromptSubmit 前置的那一行（≤180 字符）。
-// 无阻断时返回 ""，钩子不注入任何健康文本。
+// 只认快检：快检自己会读新鲜深检状态并据此给出 model_* 结论，
+// 这里再叠一份 state.Report.Blocking 只会让过期条目复活、并抢走当前最高优先级。
 func healthLine(paths newHookPaths, now time.Time) string {
-	return health.Line(healthReport(paths, now))
-}
-
-// healthReport 把快检结论与「仍新鲜」的深检结论合并。
-//
-// 为什么要合并：health.Fast 对 model_* 的推断只在深检确实探过模型时让位
-// （State.Primary.Configured），而深检落盘的 Blocking 才是那一轮的完整结论。
-// 只认 Fast 会让一份刚写下的深检阻断在下一次 `--deep` 之前消失，正好违背
-// 「深检新鲜时其结论覆盖快检推断」。合并以 code 去重，计数仍按条数。
-func healthReport(paths newHookPaths, now time.Time) health.Report {
-	report := health.Fast(healthPaths(paths), now)
-	st, err := health.LoadState(paths.HealthStatePath)
-	if err != nil || !deepFresh(st.Report, now) {
-		return report
-	}
-	report.Blocking = mergeFindings(report.Blocking, st.Report.Blocking)
-	return report
+	return health.Line(health.Fast(healthPaths(paths), now))
 }
 
 func deepFresh(report health.Report, now time.Time) bool {
@@ -73,21 +52,6 @@ func deepFresh(report health.Report, now time.Time) bool {
 		return false
 	}
 	return now.Sub(report.CheckedAt) <= deepFreshAfter
-}
-
-func mergeFindings(base, extra []health.Finding) []health.Finding {
-	seen := make(map[string]bool, len(base))
-	for _, f := range base {
-		seen[f.Code] = true
-	}
-	for _, f := range extra {
-		if seen[f.Code] {
-			continue
-		}
-		seen[f.Code] = true
-		base = append(base, f)
-	}
-	return base
 }
 
 // maybeSpawnDeep 在「该复验」时后台拉起 `mem status --deep --quiet`。
@@ -110,12 +74,6 @@ func maybeSpawnDeep(paths newHookPaths, report health.Report, now time.Time) {
 		return
 	}
 	cmd := spawnDeep(exe, "status", "--deep", "--quiet")
-	if cmd == nil {
-		// 测试二进制：不拉起，也不留锁，免得影响后续用例。
-		lock.Close()
-		_ = os.Remove(paths.HealthLockPath)
-		return
-	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "v2mem hook: 深检拉起失败，已跳过:", err)
 		lock.Close()
@@ -257,6 +215,10 @@ func readSessionMarker(path string) (healthSession, error) {
 // 深检才写出阻断结论、且还没投递过时，返回同一行并写回 surfaced=true。
 // 其余情况返回 "" —— 同一结论不在同一会话里刷第二遍。
 func surfaceAsyncHealth(paths newHookPaths, sessionID string, now time.Time) string {
+	// 没有会话 id 就没有「本次会话」的基线，补投无从判断，宁可不投。
+	if sessionID == "" {
+		return ""
+	}
 	marker, err := readSessionMarker(paths.HealthSessionPath)
 	if err != nil {
 		// 没跑过 SessionStart（或标记损坏）时当作「本会话没有基线」，不补投。
@@ -328,8 +290,13 @@ func composePromptContext(line, text string, maxChars int) string {
 	case text == "":
 		return line
 	}
-	if budget := maxChars - runeLen(line) - 2; maxChars > 0 && budget > 0 {
-		text = truncateRunes(text, budget)
+	if maxChars > 0 {
+		// 预算不够时截断的是检索结果，健康行本身不砍：它是用户唯一能
+		// 看到「模型不可用」的入口，且只有一行。
+		text = truncateRunes(text, maxChars-runeLen(line)-2)
+	}
+	if text == "" {
+		return line
 	}
 	return line + "\n\n" + text
 }

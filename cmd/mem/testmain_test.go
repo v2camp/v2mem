@@ -29,6 +29,11 @@ func TestMain(m *testing.M) {
 		_ = exec.Command("git", "config", "--global", "init.defaultBranch", "main").Run()
 	}
 
+	// 测试二进制的 os.Executable() 就是 mem 自己：SessionStart 的异步深检
+	// 一旦真拉起，会把整个测试套件再跑一遍。默认换成无害的 stub，
+	// 需要断言调用次数的用例自行覆盖并在 t.Cleanup 里还原。
+	spawnDeep = func(name string, args ...string) *exec.Cmd { return exec.Command("true") }
+
 	code := m.Run()
 
 	_ = os.RemoveAll(home)
