@@ -57,7 +57,7 @@
 
 ```go
 const (
-    MaxPendingChars      = 200_000
+    MaxPendingChars      = 200_000 // 窗口预算；单条消息不可分割，可独占并超出
     MaxPendingCandidates = 500 // 与 pendingLimit 一致；超时后按窗口状态下调
 )
 
@@ -75,12 +75,13 @@ func ReadPendingWindow(path string, maxChars, maxCandidates int) (PendingWindow,
 口径：
 
 - 预算按 **pending.jsonl 原始行字符数**计，含 JSON 语法与换行，等价于 `wc -m` 的文件长度；不按 token、不按 prompt 展开后的长度估算。
-- 逐行读取，累计字符数超过 `maxChars` 或条数达到 `maxCandidates` 时停止；正常至少读入 1 条。
+- **严格逐行读取**：用 `bufio.Reader.ReadString('\n')` 逐行取，不用带固定 token 上限的 `bufio.Scanner`。每一行是一条完整消息，**不拆分、不截断、不做字符级切分**。
+- 加入下一行会超 `maxChars` 或条数达到 `maxCandidates` 时停止；若此时窗口为空，**单独读入这一行**——允许这一条超过 200k。200k 是窗口预算，不是单条消息的硬上限。
 - **两个上限必须同时存在**：500 条短候选总字符可能远低于 200k，只按字符限等于没限；条数上限负责延迟，字符上限负责体量。
-- **候选没有 4 KiB 内容上限**（`maxEvictionBytes` 只约束淘汰记录，`validateCandidate` 不限长度）。若最老一条本身超过 200k，不能把它塞进 prompt，也不能静默截断内容：记为 `oversize` 淘汰（新增 reason），继续读下一条。`oversize` 只进淘汰区，不写记忆。
+- 不做 `oversize` 淘汰：长消息保留原文，独占一个窗口；由 §4.1.1 的超时机制决定是否等待下一轮。
 - 仍统计总条数，供触发判断与 `Skipped` 展示；不把未读部分解析成 `Candidate`。
 - FIFO：先读最老的；剩余部分仍在队首，下一轮继续，不会饿死。
-- `buildPrompt` 增加最后一道保险：若拼出的 prompt 超过 200k 字符，从尾部丢候选并重拼；正常情况不会触发，只为防 prompt 模板膨胀。
+- 200k 只约束**原始消息字符**；prompt 模板的固定开销（`- id= project= content=` 每条约 40 字符）不重复计入，与「按文件长度」的口径一致。`buildPrompt` 不做二次裁剪，避免把已读消息丢掉。
 
 #### 4.1.1 超时：留队并缩小窗口
 
@@ -93,6 +94,7 @@ func ReadPendingWindow(path string, maxChars, maxCandidates int) (PendingWindow,
 - 超时：本次窗口**不淘汰**，候选留在 pending；`window_chars` 与 `window_candidates` 同时减半（下限 20,000 字符 / 1 条），`timeout_streak++`，`next_attempt_at = now + 10m`（退避，避免每个钩子都撞一次）。
 - 成功：两个窗口值恢复 200,000 / 500，`timeout_streak=0`，清空 `next_attempt_at`。
 - 连续 3 次超时：健康快检增加 `model_slow` 提示（不阻断），建议检查模型/网络；窗口维持下限继续尝试。
+- 单条消息本身超过 200k 时，窗口已到 1 条下限，减半不再生效；连续超时只报 `model_slow`，候选继续留在 pending，**不淘汰、不截断**。
 - 非超时错误（认证失败、CLI 缺失、输出不可解析）仍走现有整批淘汰，并进入 `model_unusable` / `invalid_output`；这条边界要在测试里锁死。
 - 若 `next_attempt_at` 未到，本轮直接跳过，不调用模型。
 
@@ -235,8 +237,8 @@ mem status --line          # 保持六项一行，GUI 契约不变
 
 | 文件/包 | 改动 |
 |:--|:--|
-| `internal/memory/queue.go` | 新增 `ReadPendingWindow`、`PendingWindow`、`oversize` reason |
-| `internal/pipeline/pipeline.go` | 使用窗口读取；`Report.Skipped` / `TimedOut`；prompt 200k 保险 |
+| `internal/memory/queue.go` | 新增 `ReadPendingWindow`、`PendingWindow`（逐行读，不拆消息） |
+| `internal/pipeline/pipeline.go` | 使用窗口读取；`Report.Skipped` / `TimedOut`；不再做 prompt 二次裁剪 |
 | `cmd/mem/pipeline_trigger.go` | 读写 `pipeline-state.json`；超时留队、窗口减半、10 分钟退避 |
 | `internal/pipeline/model.go` / `internal/distill/modelconfig.go` | 统一 primary 解析（尊重 `cfg.CLI`）；`mode=off` 不外发 |
 | `internal/health/`（新） | 快检规则、深检、状态读写、建议映射 |
@@ -248,7 +250,7 @@ mem status --line          # 保持六项一行，GUI 契约不变
 
 ### 4.7 测试
 
-- `ReadPendingWindow`：未超预算全读；恰好 200k；中文多字节；条数上限先到；单条超过 200k 记 `oversize`；剩余条数与字符数正确。
+- `ReadPendingWindow`：未超预算全读；恰好 200k；中文多字节；条数上限先到；单条超过 200k 时独占窗口且内容逐字节不变；剩余条数与字符数正确；长行不被 `bufio.Scanner` 的 token 上限截断。
 - 流水线：只处理窗口、剩余留在队列；非超时失败只淘汰窗口；超时**不淘汰**、字符与条数同时减半、退避生效、成功后恢复 200k / 500；`Report.Skipped` / `TimedOut` 正确。
 - 健康规则：各代码一条表驱动用例；阻断/提示优先级；过期深检降级；`mode=off` 不探测；primary 解析尊重 `cfg.CLI`。
 - 状态文件：原子写、0600、错误脱敏、损坏时快检降级为 `deep_stale` 而非崩溃。
@@ -274,7 +276,7 @@ mem status --line          # 保持六项一行，GUI 契约不变
 
 1. 造 500 条 pending、总字符 >200k：一次只处理不超过 200k 的窗口，剩余仍在队列，下一轮继续。
 2. 模拟 15s 超时：窗口内候选**不淘汰**，字符与条数上限同时减半，10 分钟内不重试；成功后恢复 200k / 500。
-3. 造一条 >200k 的候选：记 `oversize` 淘汰，不截断、不塞进 prompt。
+3. 造一条 >200k 的候选：单独成窗、内容逐字节不变；超时只报 `model_slow`，不淘汰、不截断。
 4. 断开 codebuddy 登录：`mem status` 显示阻断与登录建议；`--deep` 能区分 primary 失败与 fallback 可用。
 5. 配好 fallback 后：`--deep` 显示 primary 失败、fallback 成功，级别为提示而非阻断。
 6. 首次会话触发异步深检；同一会话的下一次提问能看到结果，且只出现一次。
