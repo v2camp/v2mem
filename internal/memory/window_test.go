@@ -32,7 +32,8 @@ func TestReadPendingWindowStopsBeforeExceedingChars(t *testing.T) {
 	path := writeWindowFixture(t, "第一条", "第二条", "第三条")
 	data, _ := os.ReadFile(path)
 	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	budget := utf8.RuneCountInString(lines[0]) + utf8.RuneCountInString(lines[1])
+	// Chars counts the raw line including its LF, so the budget must too.
+	budget := utf8.RuneCountInString(lines[0]+"\n") + utf8.RuneCountInString(lines[1]+"\n")
 
 	w, err := ReadPendingWindow(path, budget, 500)
 	if err != nil {
@@ -40,6 +41,9 @@ func TestReadPendingWindowStopsBeforeExceedingChars(t *testing.T) {
 	}
 	if w.Read != 2 || w.Skipped != 1 || w.Total != 3 {
 		t.Fatalf("window = %+v", w)
+	}
+	if w.Chars != budget {
+		t.Fatalf("chars = %d, want %d (raw lines including LF)", w.Chars, budget)
 	}
 	if w.Candidates[0].Content != "第一条" || w.Candidates[1].Content != "第二条" {
 		t.Fatalf("FIFO order lost: %+v", w.Candidates)

@@ -22,8 +22,8 @@ const (
 // PendingWindow is one bounded, FIFO-ordered view of the pending queue.
 // Total counts every line in the file, Read counts accepted candidates,
 // Skipped counts lines left out by maxCandidates or maxChars, and Chars is
-// the consumed character budget: each accepted line's runes, counted over the
-// raw JSONL record without its LF terminator.
+// the consumed character budget: each accepted raw line's runes, counted
+// including its trailing LF, so the whole file length equals wc -m.
 type PendingWindow struct {
 	Candidates []Candidate
 	Total      int
@@ -37,7 +37,9 @@ type PendingWindow struct {
 // rename, so a reader always sees a complete file.
 //
 // A non-positive maxChars or maxCandidates selects MaxPendingChars or
-// MaxPendingCandidates. A single line larger than maxChars is still read alone
+// MaxPendingChars or MaxPendingCandidates. Character budget counts each raw
+// line including its LF, matching the file's wc -m length. A single line larger
+// than maxChars is still read alone
 // and kept byte-for-byte when it is the first accepted line; content is never
 // truncated, split or dropped. A missing file yields an empty window.
 func ReadPendingWindow(path string, maxChars, maxCandidates int) (PendingWindow, error) {
@@ -77,7 +79,7 @@ func ReadPendingWindow(path string, maxChars, maxCandidates int) (PendingWindow,
 		if stopped {
 			continue
 		}
-		n := utf8.RuneCountInString(body)
+		n := utf8.RuneCountInString(line)
 		if len(w.Candidates) >= maxCandidates || (len(w.Candidates) > 0 && w.Chars+n > maxChars) {
 			stopped = true
 			continue
