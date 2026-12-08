@@ -86,7 +86,8 @@ func ReadPendingWindow(path string, maxChars, maxCandidates int) (PendingWindow,
 		}
 		var c Candidate
 		if err := decodeStrict([]byte(body), &c); err != nil {
-			return w, err
+			// Same wording as readPendingLocked; Total is this line's 1-based number.
+			return w, fmt.Errorf("pending line %d: %w", w.Total, err)
 		}
 		w.Candidates = append(w.Candidates, c)
 		w.Chars += n

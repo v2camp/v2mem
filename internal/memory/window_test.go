@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,5 +81,47 @@ func TestReadPendingWindowMissingFileIsEmpty(t *testing.T) {
 	w, err := ReadPendingWindow(filepath.Join(t.TempDir(), "none.jsonl"), 10, 10)
 	if err != nil || w.Total != 0 || w.Read != 0 {
 		t.Fatalf("window = %+v err=%v", w, err)
+	}
+}
+
+func TestReadPendingWindowRejectsMissingFinalLF(t *testing.T) {
+	path := writeWindowFixture(t, "第一条")
+	data, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, bytes.TrimSuffix(data, []byte{'\n'}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := ReadPendingWindow(path, 1_000, 500)
+	if err == nil || !strings.Contains(err.Error(), "JSONL must end with LF") {
+		t.Fatalf("err = %v, want missing final LF", err)
+	}
+	if len(w.Candidates) != 0 {
+		t.Fatalf("candidates = %+v, want none", w.Candidates)
+	}
+}
+
+func TestReadPendingWindowRejectsBlankLine(t *testing.T) {
+	path := writeWindowFixture(t, "第一条", "第二条")
+	data, _ := os.ReadFile(path)
+	data = bytes.Replace(data, []byte{'\n'}, []byte{'\n', '\n'}, 1)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ReadPendingWindow(path, 1_000, 500)
+	if err == nil || !strings.Contains(err.Error(), "blank") {
+		t.Fatalf("err = %v, want blank line", err)
+	}
+}
+
+func TestReadPendingWindowDefaultsWhenBudgetNonPositive(t *testing.T) {
+	path := writeWindowFixture(t, "第一条", "第二条")
+	w, err := ReadPendingWindow(path, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Read != 2 || w.Skipped != 0 || w.Total != 2 {
+		t.Fatalf("window = %+v", w)
+	}
+	if w.Chars <= 0 || len(w.Candidates) != 2 {
+		t.Fatalf("defaults not applied: %+v", w)
 	}
 }
