@@ -595,3 +595,60 @@ func TestFastMissingModelFileDetail(t *testing.T) {
 		t.Fatalf("missing model.json described as a broken api config: %q", detail)
 	}
 }
+
+// 全新机器上跑一次 mem status --deep：状态是新鲜的，但 primary 根本没被探测过
+// （没有 model.json 就没有来源）。此时快检必须回落到本地配置判断，
+// 否则「未配置模型」会被这份空状态静默掉，直到 7 天后状态过期才重新报出来。
+func TestFastFreshUnconfiguredStateFallsBackToConfig(t *testing.T) {
+	p := newHealthPaths(t)
+	writeModel(t, p.ModelPath, distill.ModelConfig{Mode: "cli", CLI: "definitely-missing-cli", ModelTag: "cli@1+tpl1"})
+	writeState(t, p.StatePath, State{
+		Version: 1,
+		Report:  Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary: ProbeResult{Configured: false},
+	})
+	r := Fast(p, time.Now())
+	if !hasFinding(r.Blocking, "no_model_config") {
+		t.Fatalf("blocking=%v warnings=%v, want no_model_config", codes(r.Blocking), codes(r.Warnings))
+	}
+	if r.Stale {
+		t.Fatal("state is fresh; must not be stale")
+	}
+}
+
+// 深检真的探过模型时，坏掉的 model.json 也不该抢话：探测结论比本地文件更权威。
+func TestFastCorruptConfigWithProbedStateIsQuiet(t *testing.T) {
+	p := newHealthPaths(t)
+	writeRaw(t, p.ModelPath, "{not json")
+	writeState(t, p.StatePath, State{
+		Version: 1,
+		Report:  Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary: ProbeResult{Source: "codebuddy", Configured: true, OK: true},
+	})
+	r := Fast(p, time.Now())
+	if hasFinding(r.Blocking, "no_model_config") {
+		t.Fatalf("probed state should own the verdict: %v", codes(r.Blocking))
+	}
+}
+
+// 反过来，坏掉的 model.json 加上没探过模型的「新鲜」状态，必须把配置错误报出来 ——
+// 这正是 Finding 1 的另一半：只有探过的状态才有资格顶替本地判断。
+func TestFastCorruptConfigWithUnprobedStateReportsConfig(t *testing.T) {
+	p := newHealthPaths(t)
+	writeRaw(t, p.ModelPath, "{not json")
+	writeState(t, p.StatePath, State{
+		Version: 1,
+		Report:  Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary: ProbeResult{Configured: false},
+	})
+	r := Fast(p, time.Now())
+	var detail string
+	for _, f := range r.Blocking {
+		if f.Code == "no_model_config" {
+			detail = f.Detail
+		}
+	}
+	if !strings.Contains(detail, "无法读取或无效") {
+		t.Fatalf("blocking=%v, want no_model_config about the broken file", codes(r.Blocking))
+	}
+}

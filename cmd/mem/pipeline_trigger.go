@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/v2camp/v2mem/internal/distill"
@@ -47,7 +46,7 @@ func runPipelineIfReady() {
 // runPipelineWithState 在 runPipeline 外包一层窗口状态：超时退避期内直接跳过，
 // 跑完按报告收窄或重置窗口。状态文件缺失时首次运行使用默认窗口。
 func runPipelineWithState(ctx context.Context, paths newHookPaths, completer pipeline.Completer, now time.Time) (pipeline.Report, error) {
-	statePath := filepath.Join(paths.Dir, "pipeline-state.json")
+	statePath := paths.PipelineStatePath
 	st, _ := pipeline.LoadState(statePath)
 	if at, err := time.Parse(time.RFC3339, st.NextAttemptAt); err == nil && now.Before(at) {
 		return pipeline.Report{}, nil

@@ -131,15 +131,19 @@ func Fast(p Paths, now time.Time) Report {
 		r.add(&r.Warnings, codeDeepStale, "深检结果缺失、损坏或已超过 7 天")
 	}
 
+	// probed 表示这份新鲜状态里确实有模型探测结论。没有结论的「新鲜」状态
+	// （全新机器上跑过 --deep、或 mode=off 时期写下的状态）不能拿来顶替本地配置判断：
+	// 那会让 no_model_config 被静默 7 天，过期后又突然冒出来。
+	probed := !stale && st.Primary.Configured
 	switch {
-	case cfgErr != nil && !stale:
-		// 深检新鲜时它才是模型结论的唯一来源：刚跑过的探测已经覆盖了
+	case cfgErr != nil && probed:
+		// 深检确实探过模型时它才是模型结论的唯一来源：刚跑过的探测已经覆盖了
 		// model.json 的本地推断，不让两者互相打脸。
 	case cfgErr != nil:
 		r.add(&r.Blocking, codeNoModelConfig, "model.json 无法读取或无效：%v", cfgErr)
 	case cfg.Mode == "off":
 		r.add(&r.Blocking, codeModelOff, "model.json 的 mode=off，模型已关闭")
-	case !stale:
+	case probed:
 		modelFromState(&r, st)
 	default:
 		modelFromConfig(&r, cfg, p.ModelPath, modelPresent)
@@ -161,13 +165,10 @@ func (r *Report) add(dst *[]Finding, code, format string, args ...any) {
 // modelFromState 用新鲜深检的结论说话。规则与 spec 一致：
 // primary 失败且 fallback 未配置或也失败才算不可用。
 //
-// Primary.Configured 是必查项：mode=off 时期写入的状态里 primary 根本没被探测过，
-// 用户之后改了 model.json，这份「新鲜但没有 primary」的状态不能拿来断言模型坏了。
-// 没有结论就不下结论，交给下一次深检。
+// 调用方保证 st.Primary.Configured：没有探测结论的状态（mode=off 时期写入的、
+// 或全新机器上跑过 --deep 但根本没有来源）不能拿来断言模型好坏，
+// 那种情况由 Fast 回落到 modelFromConfig —— 这里的守卫因此不再重复。
 func modelFromState(r *Report, st State) {
-	if !st.Primary.Configured {
-		return
-	}
 	if st.Primary.OK {
 		if !st.Fallback.Configured {
 			r.add(&r.Warnings, codeNoFallback, "primary（%s）可用，但未配置 API fallback", orUnknown(st.Primary.Source))

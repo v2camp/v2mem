@@ -127,7 +127,7 @@ func (r recordingCompleter) Complete(_ context.Context, prompt string) (string, 
 // readPipelineState 读取 Hook 写下的状态文件，供退避相关断言使用。
 func readPipelineState(t *testing.T, paths newHookPaths) pipeline.State {
 	t.Helper()
-	st, err := pipeline.LoadState(filepath.Join(paths.Dir, "pipeline-state.json"))
+	st, err := pipeline.LoadState(paths.PipelineStatePath)
 	if err != nil {
 		t.Fatalf("状态文件应可解析: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestRunPipelineWithStateBacksOffAfterTimeout(t *testing.T) {
 
 func TestRunPipelineWithStateResetsAfterSuccess(t *testing.T) {
 	paths := setupNewHookHome(t)
-	statePath := filepath.Join(paths.Dir, "pipeline-state.json")
+	statePath := paths.PipelineStatePath
 	if err := pipeline.SaveState(statePath, pipeline.State{
 		WindowChars: 20_000, WindowCandidates: 1, TimeoutStreak: 3,
 	}); err != nil {
