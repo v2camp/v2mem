@@ -28,7 +28,8 @@ curl 发布版或 `make install` 落地的是真实文件，重建仓库不影�
    之后会话交给钩子自动运行（`native`，代码强制，不靠模型自觉）。
 2. **稳态运行不干预**：`SessionStart` 注入反思约定 + 最近记忆；`UserPromptSubmit` 按 query 检索；
    `Stop` / `SessionEnd` 落候选。不要为「让它记住」手动塞上下文，也不要为「确认它在跑」每轮查日志。
-3. **看一眼就够**：`mem status` 给出沉淀 / 命中 / 淘汰 / 索引 / 模型 / 同步六项。
+3. **看一眼就够**：`mem status` 给出沉淀 / 命中 / 淘汰 / 索引 / 模型 / 同步六项 + 阻断/提示；
+   有阻断按「建议」那行处理（`mem status --deep` 看逐条详情）。
    `淘汰` 持续增长时先看 `eviction.jsonl` 的 `reason`，不要直接改写入策略。
 4. **总开关**：`MEM_NO_AUTOMATION=1` 停自动捕获与提炼（显式 `mem closeout` 仍可写入）。
 

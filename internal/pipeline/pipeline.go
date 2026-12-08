@@ -25,6 +25,27 @@ type Config struct {
 	MaxWait   time.Duration
 	// Mode is "batch" (default) or "realtime".
 	Mode string
+	// WindowChars and WindowCandidates bound one run's pending window.
+	// A non-positive value selects memory.MaxPendingChars or
+	// memory.MaxPendingCandidates.
+	WindowChars      int
+	WindowCandidates int
+}
+
+// windowChars resolves the character budget for one pending window.
+func (c Config) windowChars() int {
+	if c.WindowChars <= 0 {
+		return memory.MaxPendingChars
+	}
+	return c.WindowChars
+}
+
+// windowCandidates resolves the candidate cap for one pending window.
+func (c Config) windowCandidates() int {
+	if c.WindowCandidates <= 0 {
+		return memory.MaxPendingCandidates
+	}
+	return c.WindowCandidates
 }
 
 type Input struct {
@@ -42,6 +63,12 @@ type Report struct {
 	Processed int
 	Adopted   int
 	Evicted   int
+	// Skipped counts pending lines left outside this run's window; they stay
+	// pending for a later run.
+	Skipped int
+	// TimedOut marks a run the deadline cut short. Nothing is evicted, so the
+	// whole window stays pending for a retry.
+	TimedOut bool
 	// Reasons counts evictions by reason. Callers need the breakdown to tell
 	// "model judged it worthless" apart from "the model was down".
 	Reasons map[string]int
@@ -87,11 +114,12 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 	if strings.TrimSpace(input.PendingPath) == "" {
 		return report, errors.New("pending path is required")
 	}
-	pending, err := memory.ReadPending(input.PendingPath)
+	window, err := memory.ReadPendingWindow(input.PendingPath, cfg.windowChars(), cfg.windowCandidates())
 	if err != nil {
 		return report, err
 	}
-	if len(pending) == 0 || !ShouldTrigger(len(pending), oldestCandidate(pending), time.Now(), cfg) {
+	pending := window.Candidates
+	if window.Total == 0 || !ShouldTrigger(window.Total, oldestCandidate(pending), time.Now(), cfg) {
 		return report, nil
 	}
 	if input.Completer == nil {
@@ -99,8 +127,16 @@ func Run(ctx context.Context, cfg Config, input Input) (Report, error) {
 	}
 	report.Triggered = true
 	report.Processed = len(pending)
+	report.Skipped = window.Skipped
 	raw, err := input.Completer.Complete(ctx, buildPrompt(pending, input.Project, input.Context))
 	if err != nil {
+		// A timeout is a lost attempt, not a verdict: keep the window pending.
+		// CLI and ollama completers flatten ctx.Err() into a plain string, so
+		// the error chain alone cannot prove a deadline was hit.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			report.TimedOut = true
+			return report, nil
+		}
 		return finishWithEvictions(report, input, pending, memory.EvictionModelDown)
 	}
 	facts, err := ParseFacts(raw)

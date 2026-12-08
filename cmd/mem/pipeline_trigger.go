@@ -14,7 +14,8 @@ import (
 )
 
 // pipelineTimeout 是 Hook 内联跑批量提炼的预算。宿主给钩子的超时通常 20s，
-// 这里留 5s 余量；超时导致模型失败时，候选会进入淘汰区而不是无限堆积。
+// 这里留 5s 余量；超时只是丢掉一次尝试，候选保持 pending，并把窗口减半、
+// 退避 10 分钟，等下一轮用更小的窗口重试。
 const pipelineTimeout = 15 * time.Second
 
 // runPipelineIfReady 是自动写侧的触发点：每轮 Hook 都检查一次，满足批量条件
@@ -34,12 +35,34 @@ func runPipelineIfReady() {
 	paths := defaultNewHookPaths()
 	ctx, cancel := context.WithTimeout(context.Background(), pipelineTimeout)
 	defer cancel()
-	report, err := runPipeline(ctx, paths, fallback, time.Now(), pipeline.Config{})
+	report, err := runPipelineWithState(ctx, paths, fallback, time.Now())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "v2mem pipeline:", err)
 		return
 	}
 	recordPipelineMetric(report)
+}
+
+// runPipelineWithState 在 runPipeline 外包一层窗口状态：超时退避期内直接跳过，
+// 跑完按报告收窄或重置窗口。状态文件缺失时首次运行使用默认窗口。
+func runPipelineWithState(ctx context.Context, paths newHookPaths, completer pipeline.Completer, now time.Time) (pipeline.Report, error) {
+	statePath := paths.PipelineStatePath
+	st, _ := pipeline.LoadState(statePath)
+	if at, err := time.Parse(time.RFC3339, st.NextAttemptAt); err == nil && now.Before(at) {
+		return pipeline.Report{}, nil
+	}
+	report, err := runPipeline(ctx, paths, completer, now, pipeline.Config{
+		WindowChars:      st.WindowChars,
+		WindowCandidates: st.WindowCandidates,
+	})
+	if err != nil {
+		return report, err
+	}
+	st = pipeline.NextState(st, report, now)
+	if err := pipeline.SaveState(statePath, st); err != nil {
+		fmt.Fprintln(os.Stderr, "v2mem pipeline state:", err)
+	}
+	return report, nil
 }
 
 // recordPipelineMetric persists one batch outcome. Without this the加工/丢弃

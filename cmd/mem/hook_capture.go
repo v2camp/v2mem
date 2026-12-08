@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/v2camp/v2mem/internal/harness"
+	"github.com/v2camp/v2mem/internal/health"
 	"github.com/v2camp/v2mem/internal/index"
 	"github.com/v2camp/v2mem/internal/memory"
 	"github.com/v2camp/v2mem/internal/rules"
@@ -29,6 +30,12 @@ type newHookPaths struct {
 	IndexPath    string
 	MetricsDir   string
 	DedupPath    string
+	// 健康状态与锁的位置由这里统一定义：深检（mem status --deep）、钩子与
+	// 快检读写的是同一批文件，各命令自己拼路径必然漂移。
+	HealthStatePath   string
+	PipelineStatePath string
+	HealthLockPath    string
+	HealthSessionPath string
 }
 
 func defaultNewHookPaths() newHookPaths {
@@ -47,6 +54,11 @@ func defaultNewHookPaths() newHookPaths {
 		IndexPath:    filepath.Join(dir, "index", "mem.db"),
 		MetricsDir:   filepath.Join(dir, "metrics"),
 		DedupPath:    filepath.Join(dir, "dedup.json"),
+
+		HealthStatePath:   filepath.Join(dir, "health-state.json"),
+		PipelineStatePath: filepath.Join(dir, "pipeline-state.json"),
+		HealthLockPath:    filepath.Join(dir, "health.lock"),
+		HealthSessionPath: filepath.Join(dir, "health", "session.json"),
 	}
 }
 
@@ -56,15 +68,16 @@ func handleNewHook(in hookInput, event harness.Event, project string, maxChars i
 	paths := defaultNewHookPaths()
 	switch event {
 	case harness.EventSessionStart:
-		text, err := recentMemoryContext(paths, project, maxChars)
+		return handleSessionStart(paths, in, project, maxChars), nil
+	case harness.EventPromptSubmit:
+		text, err := injectNewContext(paths, project, in.Prompt, maxChars)
 		if err != nil {
-			return reflectionInstruction, nil
+			// 检索失败不阻断提问：钩子只写过 stderr，注入照旧可空。
+			fmt.Fprintln(os.Stderr, "v2mem hook: 检索注入失败，已跳过:", err)
+			text = ""
 		}
-		if text == "" {
-			return reflectionInstruction, nil
-		}
-		return reflectionInstruction + "\n\n" + text, nil
-	case harness.EventPromptSubmit, harness.EventPreCompact:
+		return composePromptContext(surfaceAsyncHealth(paths, in.sessionID(), nowFunc()), text, maxChars), nil
+	case harness.EventPreCompact:
 		return injectNewContext(paths, project, in.Prompt, maxChars)
 	default:
 		if isNewCaptureEvent(event) {
@@ -72,6 +85,28 @@ func handleNewHook(in hookInput, event harness.Event, project string, maxChars i
 		}
 		return "", nil
 	}
+}
+
+// handleSessionStart 拼会话开头的注入：健康行在最前，且独立于记忆命中；
+// 随后按需后台拉起深检，并写下本会话标记供 UserPromptSubmit 补投。
+// 每一步失败都只写 stderr：健康检查永远不能把人挡在会话之外。
+func handleSessionStart(paths newHookPaths, in hookInput, project string, maxChars int) string {
+	now := nowFunc()
+	line := healthLine(paths, now)
+	st, err := health.LoadState(paths.HealthStatePath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintln(os.Stderr, "v2mem hook: 健康状态不可读，按无深检记录处理:", err)
+	}
+	maybeSpawnDeep(paths, st.Report, now)
+	if err := writeSessionMarker(paths, in.sessionID(), now); err != nil {
+		fmt.Fprintln(os.Stderr, "v2mem hook: 会话标记写入失败，健康补投将跳过:", err)
+	}
+	memories, err := recentMemoryContext(paths, project, maxChars)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "v2mem hook: 记忆读取失败，已跳过:", err)
+		memories = ""
+	}
+	return composeSessionStart(line, memories, maxChars)
 }
 
 func isNewCaptureEvent(event harness.Event) bool {

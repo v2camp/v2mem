@@ -25,7 +25,7 @@ const usageText = `v2mem (mem) — 本地文件记忆库
   mem mcp                           MCP server（stdio，唯一工具 mem）
   mem harness [--json]              只读诊断：各宿主接入层级与配置落点
   mem search "<查询>" [选项]        检索已定记忆（中文单字+双字，BM25）
-  mem status [--json|--line]        沉淀/命中/淘汰/索引/模型/同步状态
+  mem status [--deep|--json|--line] 沉淀/命中/淘汰/索引/模型/同步状态（--deep 真实探测）
   mem observe [--week YYYY-Www]     按周观测：准入/加工/记忆/丢弃/读侧/同步健康度 + 明细抽样
   mem sync <远端url> [分支]         store/ 跨设备 git 同步（冲突由模型辅助）
   mem migrate [选项]                一次性迁移旧 SQLite memories 到 memory.md

@@ -123,3 +123,95 @@ type recordingCompleter func(string) (string, error)
 func (r recordingCompleter) Complete(_ context.Context, prompt string) (string, error) {
 	return r(prompt)
 }
+
+// readPipelineState 读取 Hook 写下的状态文件，供退避相关断言使用。
+func readPipelineState(t *testing.T, paths newHookPaths) pipeline.State {
+	t.Helper()
+	st, err := pipeline.LoadState(paths.PipelineStatePath)
+	if err != nil {
+		t.Fatalf("状态文件应可解析: %v", err)
+	}
+	return st
+}
+
+func TestRunPipelineWithStateFirstRunUsesDefaults(t *testing.T) {
+	paths := setupNewHookHome(t)
+	seedPending(t, paths, 1)
+	report, err := runPipelineWithState(context.Background(), paths, fixedCompleter(`[]`), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Triggered {
+		t.Fatal("1 条候选不应触发")
+	}
+	st := readPipelineState(t, paths)
+	if st.WindowChars != 200_000 || st.WindowCandidates != 500 {
+		t.Fatalf("首次运行应采用默认窗口: %+v", st)
+	}
+	if st.NextAttemptAt != "" || st.TimeoutStreak != 0 {
+		t.Fatalf("未超时不应写退避: %+v", st)
+	}
+}
+
+func TestRunPipelineWithStateBacksOffAfterTimeout(t *testing.T) {
+	paths := setupNewHookHome(t)
+	seedPending(t, paths, 3)
+	now := time.Now()
+	failing := recordingCompleter(func(string) (string, error) { return "", context.DeadlineExceeded })
+	report, err := runPipelineWithState(context.Background(), paths, failing, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.TimedOut {
+		t.Fatalf("应标记为超时: %+v", report)
+	}
+	st := readPipelineState(t, paths)
+	if st.WindowChars != 100_000 || st.WindowCandidates != 250 || st.TimeoutStreak != 1 {
+		t.Fatalf("超时应减半窗口并累计连击: %+v", st)
+	}
+	at, err := time.Parse(time.RFC3339, st.NextAttemptAt)
+	if err != nil || at.Sub(now) < 10*time.Minute-time.Second {
+		t.Fatalf("退避应约 10 分钟: %q err=%v", st.NextAttemptAt, err)
+	}
+	if pending, err := memory.ReadPending(paths.PendingPath); err != nil || len(pending) != 3 {
+		t.Fatalf("超时不应消费 pending: %d err=%v", len(pending), err)
+	}
+
+	// 退避窗口内再次触发应直接跳过，不调用模型。
+	calls := 0
+	counting := recordingCompleter(func(string) (string, error) { calls++; return `[]`, nil })
+	if _, err := runPipelineWithState(context.Background(), paths, counting, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("退避期内不应调用模型, got %d 次", calls)
+	}
+}
+
+func TestRunPipelineWithStateResetsAfterSuccess(t *testing.T) {
+	paths := setupNewHookHome(t)
+	statePath := paths.PipelineStatePath
+	if err := pipeline.SaveState(statePath, pipeline.State{
+		WindowChars: 20_000, WindowCandidates: 1, TimeoutStreak: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cands := seedPending(t, paths, 3)
+	report, err := runPipelineWithState(context.Background(), paths,
+		fixedCompleter(`[{"id":"`+cands[0].ID+`","facts":["事实"]}]`), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Triggered || report.TimedOut {
+		t.Fatalf("应正常触发: %+v", report)
+	}
+	// 状态文件里的 1 条候选上限必须真的走到 pipeline.Run，否则窗口接线被删掉
+	// 也照样通过：3 条 pending 只处理窗口内 1 条，其余 2 条留在 pending。
+	if report.Processed != 1 || report.Skipped != 2 {
+		t.Fatalf("窗口应只处理 1 条并跳过 2 条: %+v", report)
+	}
+	st := readPipelineState(t, paths)
+	if st.WindowChars != 200_000 || st.WindowCandidates != 500 || st.TimeoutStreak != 0 || st.NextAttemptAt != "" {
+		t.Fatalf("成功应重置窗口与退避: %+v", st)
+	}
+}
