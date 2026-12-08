@@ -579,6 +579,52 @@ func TestFastIgnoresUnconfiguredStatePrimaryFallback(t *testing.T) {
 	}
 }
 
+// 只有 fallback 的机器（mode=api）上报健康的唯一依据就是 fallback 探测：
+// 它失败必须阻断，不能被「primary 没配」的沉默吞掉。
+func TestFastFallbackOnlyFailureBlocks(t *testing.T) {
+	p := newHealthPaths(t)
+	writeModel(t, p.ModelPath, distill.ModelConfig{
+		Mode: "api", Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-test",
+	})
+	writeState(t, p.StatePath, State{
+		Version:  1,
+		Report:   Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary:  ProbeResult{Configured: false},
+		Fallback: ProbeResult{Source: "deepseek/deepseek-chat", Configured: true, Error: "unauthorized"},
+	})
+	r := Fast(p, time.Now())
+	if !hasFinding(r.Blocking, "model_unusable") {
+		t.Fatalf("blocking=%v warnings=%v, want model_unusable", codes(r.Blocking), codes(r.Warnings))
+	}
+	var detail string
+	for _, f := range r.Blocking {
+		if f.Code == "model_unusable" {
+			detail = f.Detail
+		}
+	}
+	if !strings.Contains(detail, "仅配置了 fallback") {
+		t.Fatalf("detail = %q", detail)
+	}
+}
+
+// 反过来：只有 fallback 且它可用时，快检必须完全沉默（不报 no_model_config）。
+func TestFastFallbackOnlySuccessIsQuiet(t *testing.T) {
+	p := newHealthPaths(t)
+	writeModel(t, p.ModelPath, distill.ModelConfig{
+		Mode: "api", Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-test",
+	})
+	writeState(t, p.StatePath, State{
+		Version:  1,
+		Report:   Report{CheckedAt: time.Now().Add(-time.Minute)},
+		Primary:  ProbeResult{Configured: false},
+		Fallback: ProbeResult{Source: "deepseek/deepseek-chat", Configured: true, OK: true},
+	})
+	r := Fast(p, time.Now())
+	if len(r.Blocking) != 0 || len(r.Warnings) != 0 {
+		t.Fatalf("blocking=%v warnings=%v, want silence", codes(r.Blocking), codes(r.Warnings))
+	}
+}
+
 func TestFastMissingModelFileDetail(t *testing.T) {
 	p := newHealthPaths(t)
 	r := Fast(p, time.Now())

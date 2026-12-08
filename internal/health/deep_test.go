@@ -115,6 +115,67 @@ func TestDeepPrimaryUnconfiguredHasNoBlocking(t *testing.T) {
 	}
 }
 
+// 只有 fallback 的机器（mode=api，没有 CLI）：fallback 是唯一来源，失败即不可用，
+// 不能因为 primary 没配就报「健康」。
+func TestDeepFallbackOnlyFailureIsBlocking(t *testing.T) {
+	bad := func(context.Context, string) (string, error) { return "", errors.New("unauthorized") }
+	st, err := Deep(context.Background(), DeepOptions{
+		Model:    distill.ModelConfig{Mode: "api", Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-test"},
+		Fallback: bad,
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasCode(st.Report.Blocking, "model_unusable") {
+		t.Fatalf("blocking = %+v", st.Report.Blocking)
+	}
+	if st.Primary.Configured || !st.Fallback.Configured || st.Fallback.OK {
+		t.Fatalf("probe results = primary=%+v fallback=%+v", st.Primary, st.Fallback)
+	}
+	var detail string
+	for _, f := range st.Report.Blocking {
+		if f.Code == "model_unusable" {
+			detail = f.Detail
+		}
+	}
+	if !strings.Contains(detail, "仅配置了 fallback") || !strings.Contains(detail, "unauthorized") {
+		t.Fatalf("detail = %q", detail)
+	}
+}
+
+// 反过来：只有 fallback 且它可用时，深检不能发明任何模型结论。
+func TestDeepFallbackOnlySuccessIsQuiet(t *testing.T) {
+	ok := func(context.Context, string) (string, error) {
+		return `[{"id":"setup","facts":[]}]`, nil
+	}
+	st, _ := Deep(context.Background(), DeepOptions{
+		Model:    distill.ModelConfig{Mode: "api", Provider: "deepseek", Model: "deepseek-chat", APIKey: "sk-test"},
+		Fallback: ok,
+	}, time.Now())
+	if len(st.Report.Blocking) != 0 || len(st.Report.Warnings) != 0 {
+		t.Fatalf("blocking=%+v warnings=%+v", st.Report.Blocking, st.Report.Warnings)
+	}
+	if !st.Fallback.OK {
+		t.Fatalf("fallback should be OK: %+v", st.Fallback)
+	}
+}
+
+// `null` 能被 json 解码成 nil 切片且不报错，但它不是可用的提炼结论：
+// 探测进程退出 0 也必须判失败。
+func TestDeepNullOutputIsUnusable(t *testing.T) {
+	nullProbe := func(context.Context, string) (string, error) { return " null \n", nil }
+	st, _ := Deep(context.Background(), DeepOptions{
+		Model:       distill.ModelConfig{Mode: "cli", CLI: "codebuddy"},
+		PrimaryName: "codebuddy", Primary: nullProbe,
+	}, time.Now())
+	if st.Primary.OK {
+		t.Fatalf("null output marked OK: %+v", st.Primary)
+	}
+	if !hasCode(st.Report.Blocking, "model_unusable") {
+		t.Fatalf("blocking = %+v", st.Report.Blocking)
+	}
+}
+
 // 错误文本落盘前必须脱敏并截断：状态文件会被 --json 与复核脚本转发出去。
 //
 // key 刻意放在最前面：截断只会砍掉尾部，只有这样 [redacted] 必须由脱敏

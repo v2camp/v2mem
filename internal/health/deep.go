@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -31,6 +32,10 @@ const (
 	// errorMaxRunes 限制落盘错误长度：够定位问题，又不至于把整段模型输出写进状态。
 	errorMaxRunes = 200
 )
+
+// errNullModelOutput 把「模型只回了一个 null」判成不可用：json 解码它会得到
+// 一个 nil 切片且不报错，但真正的提炼拿到这种回答等于一无所获。
+var errNullModelOutput = errors.New("模型输出为 null，没有可解析的结论")
 
 // Deep 跑一次真实探测：primary 与 fallback 各用真实 prompt 验证，结论写入 State。
 //
@@ -92,7 +97,15 @@ func probeModel(ctx context.Context, probe Probe, prompt string, timeout time.Du
 	if err == nil {
 		// 输出过了契约校验才算「可用」：探测进程退出 0 但回答不是 FactSet
 		// 时，真正的提炼仍然会失败，不能算通过。
-		_, err = pipeline.ParseFacts(raw)
+		facts, parseErr := pipeline.ParseFacts(raw)
+		switch {
+		case parseErr != nil:
+			err = parseErr
+		case facts == nil:
+			// `null` 能被 json 解码成 nil 切片且不报错，但这不是一次可用的
+			// 提炼：判它失败，免得健康的机器在真正提炼时整批落空。
+			err = errNullModelOutput
+		}
 	}
 	if err != nil {
 		res.Error = safeError(err, apiKey)
@@ -127,10 +140,18 @@ func fallbackLabel(cfg distill.ModelConfig) string {
 	}
 }
 
-// addModelFindings 只产出模型相关结论。primary 未配置时保持沉默：
+// addModelFindings 只产出模型相关结论。primary 与 fallback 都没配置时保持沉默：
 // 配置缺失由快检的 no_model_config / cli_missing 负责，深检不发明新代码。
+//
+// 只有 fallback 的机器（mode=api）是唯一来源都在 fallback 上：它失败就是
+// 模型不可用，不能因为「primary 没配」就报「健康」。
 func addModelFindings(r *Report, primary, fallback ProbeResult) {
 	if !primary.Configured {
+		if !fallback.Configured || fallback.OK {
+			return
+		}
+		r.add(&r.Blocking, codeModelUnusable, "仅配置了 fallback（%s），且 fallback 探测失败：%s",
+			orUnknown(fallback.Source), firstNonEmpty(fallback.Error, "fallback 探测失败"))
 		return
 	}
 	primaryErr := firstNonEmpty(primary.Error, "primary 探测失败")

@@ -137,6 +137,11 @@ var (
 // statusDeepProbeTimeout 与 setup 的 CLI 探测一致：首次冷启动要拉起会话。
 const statusDeepProbeTimeout = 30 * time.Second
 
+// statusDeepDeadline 是整次深检的总预算，而不是只靠单个探测的超时：
+// primary 30s 与 fallback 15s 串行起来，两个都挂住时进程会拖到 45s+，
+// 钩子拉起的那次 --quiet 还可能撞上下一轮会话。60s 是 spec 的 CLI 基线。
+const statusDeepDeadline = 60 * time.Second
+
 // runStatusDeep 真实探测 primary/fallback 并把结论落盘。
 // 探测失败不是错误——它会变成 Findings；只有状态文件写不进去才返回 error。
 func runStatusDeep() error {
@@ -166,7 +171,10 @@ func runStatusDeep() error {
 			fallback = func(ctx context.Context, p string) (string, error) { return complete(ctx, p) }
 		}
 	}
-	st, err := healthDeep(context.Background(), health.DeepOptions{
+	// 总预算优先于单探超时：ctx 到期后两个探测都立刻返回，深检不会拖过 60s。
+	ctx, cancel := context.WithTimeout(context.Background(), statusDeepDeadline)
+	defer cancel()
+	st, err := healthDeep(ctx, health.DeepOptions{
 		Model: cfg, PrimaryName: name, Primary: primary, Fallback: fallback,
 	}, time.Now())
 	if err != nil {

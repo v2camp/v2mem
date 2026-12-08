@@ -59,6 +59,17 @@ func deepFresh(report health.Report, now time.Time) bool {
 // 判断依据只看深检状态与本地文件，不靠快检看起来恢复了来猜认证状态：
 // 状态缺失、跨本地日期、满 24h、model.json 刚改过、上次阻断已过 1h。
 func maybeSpawnDeep(paths newHookPaths, report health.Report, now time.Time) {
+	// mode=off 是「不对外发一个字」的明确授权：不抢锁、不拉进程，
+	// 让深检连一次模型都不探测。
+	cfg, err := distill.LoadModelConfig(distill.DefaultModelConfigPath())
+	if err != nil {
+		// 配置读不出来时深检只会再报一次同样的错：不花一次进程。
+		fmt.Fprintln(os.Stderr, "v2mem hook: model.json 不可读，跳过深检:", err)
+		return
+	}
+	if cfg.Mode == "off" {
+		return
+	}
 	if !deepDue(paths, report, now) {
 		return
 	}
@@ -164,7 +175,9 @@ type healthSession struct {
 
 func writeSessionMarker(paths newHookPaths, sessionID string, now time.Time) error {
 	return saveSessionMarker(paths.HealthSessionPath, healthSession{
-		SessionID: sessionID, StartedAt: now, Surfaced: false,
+		// 截到秒：health-state.json 的 checked_at 落盘时同样只到秒，
+		// 不截会让「同一秒内写出的深检结果」永远显得比会话旧，补投丢失。
+		SessionID: sessionID, StartedAt: now.Truncate(time.Second), Surfaced: false,
 	})
 }
 
@@ -242,7 +255,9 @@ func surfaceAsyncHealth(paths newHookPaths, sessionID string, now time.Time) str
 	if !deepFresh(st.Report, now) {
 		return ""
 	}
-	if !st.Report.CheckedAt.After(marker.StartedAt) {
+	// 两边都归一到秒：checked_at 落盘只到秒，与 SessionStart 落在同一秒的深检
+	// 不能被判成「早于本会话」——用 !Before 把相等当成「本会话之后」。
+	if st.Report.CheckedAt.Before(marker.StartedAt.Truncate(time.Second)) {
 		return ""
 	}
 	if len(st.Report.Blocking) == 0 {

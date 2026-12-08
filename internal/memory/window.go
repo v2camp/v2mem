@@ -37,7 +37,7 @@ type PendingWindow struct {
 // rename, so a reader always sees a complete file.
 //
 // A non-positive maxChars or maxCandidates selects MaxPendingChars or
-// MaxPendingChars or MaxPendingCandidates. Character budget counts each raw
+// MaxPendingCandidates respectively. Character budget counts each raw
 // line including its LF, matching the file's wc -m length. A single line larger
 // than maxChars is still read alone
 // and kept byte-for-byte when it is the first accepted line; content is never

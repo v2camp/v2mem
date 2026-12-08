@@ -195,6 +195,36 @@ func TestStatusDeepQuietWritesStateSilently(t *testing.T) {
 
 // TestStatusDeepPrintsFreshHealth：深检结论落盘后，同一条命令打印的摘要必须用它，
 // 不需要用户再跑一次 mem status。
+// TestStatusDeepCapsTotalProbeTime：单探超时是 30s/15s，但整次深检必须有
+// 60s 总预算——两个探测串行挂住时不能拖过一分钟。
+func TestStatusDeepCapsTotalProbeTime(t *testing.T) {
+	setupNewHookHome(t)
+	origDeep, origSave := healthDeep, healthSave
+	t.Cleanup(func() { healthDeep, healthSave = origDeep, origSave })
+
+	var sawDeadline bool
+	healthDeep = func(ctx context.Context, _ health.DeepOptions, now time.Time) (health.State, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Error("deep context has no deadline")
+		} else {
+			sawDeadline = true
+			if left := time.Until(deadline); left > 60*time.Second || left < 50*time.Second {
+				t.Errorf("deep budget = %v, want ~60s", left)
+			}
+		}
+		return health.State{Version: 1, Report: health.Report{CheckedAt: now}}, nil
+	}
+	healthSave = func(string, health.State) error { return nil }
+
+	if err := runStatusDeep(); err != nil {
+		t.Fatal(err)
+	}
+	if !sawDeadline {
+		t.Fatal("deep was never called")
+	}
+}
+
 func TestStatusDeepPrintsFreshHealth(t *testing.T) {
 	paths := setupNewHookHome(t)
 	origDeep, origSave := healthDeep, healthSave

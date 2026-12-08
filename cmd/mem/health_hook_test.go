@@ -139,6 +139,43 @@ func TestPromptSubmitWithoutSessionIDDoesNotSurface(t *testing.T) {
 	}
 }
 
+// 深检落在会话开始后的「同一秒」不算旧：checked_at 落盘只到秒，
+// 标记也截到秒，补投必须用 !Before 才不会丢掉这条结论。
+func TestPromptSubmitSurfacesSameSecondDeepResult(t *testing.T) {
+	paths := setupNewHookHome(t)
+	writeModel(t, distill.DefaultModelConfigPath(), distill.ModelConfig{Mode: "cli", CLI: "sh", ModelTag: "sh@1+tpl1"})
+	second := time.Now().Truncate(time.Second)
+	seedSessionMarker(t, paths, "s1", second)
+	writeHealthState(t, paths, health.Report{CheckedAt: second, Blocking: []health.Finding{
+		{Code: "model_unusable", Suggestion: "终端运行 codebuddy 后 /login"},
+	}})
+	first, _ := handleNewHook(hookInput{EventName: "UserPromptSubmit", SessionID: "s1", Prompt: "你好"}, harness.EventPromptSubmit, "demo", defaultHookBudget)
+	if !strings.Contains(first, "v2mem 健康") {
+		t.Fatalf("same-second result lost: %q", first)
+	}
+	again, _ := handleNewHook(hookInput{EventName: "UserPromptSubmit", SessionID: "s1", Prompt: "再说一次"}, harness.EventPromptSubmit, "demo", defaultHookBudget)
+	if strings.Contains(again, "v2mem 健康") {
+		t.Fatalf("same-second result surfaced twice: %q", again)
+	}
+}
+
+// SessionStart 写下的标记必须截到秒，否则 checked_at（只到秒）永远早于标记，
+// 同一秒内写出的深检结果照样补投不出来。
+func TestSessionMarkerTruncatedToSecond(t *testing.T) {
+	paths := setupNewHookHome(t)
+	start := time.Now()
+	if err := writeSessionMarker(paths, "s1", start); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := readSessionMarker(paths.HealthSessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !marker.StartedAt.Equal(start.Truncate(time.Second)) {
+		t.Fatalf("started_at = %v, want %v", marker.StartedAt, start.Truncate(time.Second))
+	}
+}
+
 func TestComposePromptContextTruncatesToBudget(t *testing.T) {
 	line := "v2mem 健康 阻断1：模型不可用"
 	out := composePromptContext(line, strings.Repeat("命中", 100), runeLen(line)+10)
@@ -194,6 +231,27 @@ func TestMaybeSpawnDeepStaleStateSpawnsOnce(t *testing.T) {
 	maybeSpawnDeep(paths, health.Report{CheckedAt: now.Add(-25 * time.Hour)}, now)
 	if calls != 1 {
 		t.Fatalf("spawned %d times, want 1", calls)
+	}
+}
+
+// mode=off 是「不对外发一个字」的授权：哪怕状态很旧、该复验，也不能抢锁、
+// 不能拉起深检进程。
+func TestMaybeSpawnDeepSkipsModeOff(t *testing.T) {
+	paths := setupNewHookHome(t)
+	writeModel(t, distill.DefaultModelConfigPath(), distill.ModelConfig{Mode: "off"})
+	calls := 0
+	old := spawnDeep
+	spawnDeep = func(string, ...string) *exec.Cmd { calls++; return exec.Command("true") }
+	defer func() { spawnDeep = old }()
+	now := time.Now()
+	// 状态缺失 + 25 小时前：不拦的话两条条件都会拉起。
+	maybeSpawnDeep(paths, health.Report{}, now)
+	maybeSpawnDeep(paths, health.Report{CheckedAt: now.Add(-25 * time.Hour)}, now)
+	if calls != 0 {
+		t.Fatalf("spawned %d times with mode=off", calls)
+	}
+	if _, err := os.Stat(paths.HealthLockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock must not be created with mode=off: %v", err)
 	}
 }
 
