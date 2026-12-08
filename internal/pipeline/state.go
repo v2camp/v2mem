@@ -120,8 +120,11 @@ func (s State) Reset() State {
 
 // NextState folds one run's report into the carried state. A run that never
 // triggered leaves the state untouched, so a suppressed turn cannot erase a
-// pending backoff. A timeout halves the window and pushes the next attempt out;
-// any other completed run means the model is healthy again, so reset.
+// pending backoff. A timeout halves the window and pushes the next attempt out,
+// keeping the narrowed window for the retry. A model failure is an auth or
+// availability problem, not a sign the batch was too big, so it also leaves the
+// window alone. Only a completed, non-timeout run proves the model is healthy
+// and resets to the full window.
 func NextState(st State, report Report, now time.Time) State {
 	if !report.Triggered {
 		return st
@@ -130,6 +133,9 @@ func NextState(st State, report Report, now time.Time) State {
 		st = st.Halve()
 		st.TimeoutStreak++
 		st.NextAttemptAt = now.Add(TimeoutBackoff).UTC().Format(time.RFC3339)
+		return st
+	}
+	if report.ModelFailed {
 		return st
 	}
 	return st.Reset()

@@ -205,6 +205,11 @@ func TestRunPipelineWithStateResetsAfterSuccess(t *testing.T) {
 	if !report.Triggered || report.TimedOut {
 		t.Fatalf("应正常触发: %+v", report)
 	}
+	// 状态文件里的 1 条候选上限必须真的走到 pipeline.Run，否则窗口接线被删掉
+	// 也照样通过：3 条 pending 只处理窗口内 1 条，其余 2 条留在 pending。
+	if report.Processed != 1 || report.Skipped != 2 {
+		t.Fatalf("窗口应只处理 1 条并跳过 2 条: %+v", report)
+	}
 	st := readPipelineState(t, paths)
 	if st.WindowChars != 200_000 || st.WindowCandidates != 500 || st.TimeoutStreak != 0 || st.NextAttemptAt != "" {
 		t.Fatalf("成功应重置窗口与退避: %+v", st)

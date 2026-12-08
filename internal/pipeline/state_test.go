@@ -61,6 +61,15 @@ func TestNextStateLeavesStateAloneWhenNotTriggered(t *testing.T) {
 	}
 }
 
+func TestNextStateModelFailureKeepsWindow(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	st := State{WindowChars: 20_000, WindowCandidates: 1, TimeoutStreak: 2}
+	// 模型不可用（认证/服务故障）不是批次太大的证据，窗口必须原样保留。
+	if got := NextState(st, Report{Triggered: true, ModelFailed: true, Evicted: 1}, now); got != st {
+		t.Fatalf("模型失败不应重置窗口: %+v, 期望 %+v", got, st)
+	}
+}
+
 func TestLoadStateMalformedJSONReturnsDefaultsAndError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pipeline-state.json")
 	if err := os.WriteFile(path, []byte("{bad}\n"), 0o600); err != nil {

@@ -60,7 +60,9 @@ func runPipelineWithState(ctx context.Context, paths newHookPaths, completer pip
 		return report, err
 	}
 	st = pipeline.NextState(st, report, now)
-	_ = pipeline.SaveState(statePath, st)
+	if err := pipeline.SaveState(statePath, st); err != nil {
+		fmt.Fprintln(os.Stderr, "v2mem pipeline state:", err)
+	}
 	return report, nil
 }
 
