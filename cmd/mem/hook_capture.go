@@ -29,6 +29,12 @@ type newHookPaths struct {
 	IndexPath    string
 	MetricsDir   string
 	DedupPath    string
+	// 健康状态与锁的位置由这里统一定义：深检（mem status --deep）、钩子与
+	// 快检读写的是同一批文件，各命令自己拼路径必然漂移。
+	HealthStatePath   string
+	PipelineStatePath string
+	HealthLockPath    string
+	HealthSessionPath string
 }
 
 func defaultNewHookPaths() newHookPaths {
@@ -47,6 +53,11 @@ func defaultNewHookPaths() newHookPaths {
 		IndexPath:    filepath.Join(dir, "index", "mem.db"),
 		MetricsDir:   filepath.Join(dir, "metrics"),
 		DedupPath:    filepath.Join(dir, "dedup.json"),
+
+		HealthStatePath:   filepath.Join(dir, "health-state.json"),
+		PipelineStatePath: filepath.Join(dir, "pipeline-state.json"),
+		HealthLockPath:    filepath.Join(dir, "health.lock"),
+		HealthSessionPath: filepath.Join(dir, "health", "session.json"),
 	}
 }
 
