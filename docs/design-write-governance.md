@@ -174,7 +174,7 @@ MCP `add` 的 schema 声明 `required:["content"]`；写侧一律带 `source`（
 默认安装下，「候选积压」没有任何主动触发点。库内已有 `有观测无采纳` 信号
 （`cmd/mem/measure.go:787`），但 SessionStart 注入块不提候选、MCP 工具面无裁决入口、
 `GCCandidates`（`internal/store/candidates.go`）只由手工 `mem gc --candidates` 调用、
-12h 巡检是宿主侧额外配置的定时任务。结果是「观测 → candidates → accept」的最后一跳
+运行巡检按需要手工执行（不配置定时任务）。结果是「观测 → candidates → accept」的最后一跳
 依赖用户记得去跑 CLI；`VALUE.md §3.3` 的采纳率判据会把「没人看见」误读成
 「价值指向不成立」，进而按判据停掉一个其实从未被看见的功能。
 
@@ -235,7 +235,7 @@ MCP `add` 的 schema 声明 `required:["content"]`；写侧一律带 `source`（
 
 | 维度 | 结论 |
 |:---|:---|
-| 触发点 | 写侧 `Stop` / `SessionEnd` detach 的 `mem maintain --stage=close`，以及 12h 定时任务；读路径零写 |
+| 触发点 | 写侧 `Stop` / `SessionEnd` detach 的 `mem maintain --stage=close`，以及无会话时的人工补跑；读路径零写 |
 | 顺序 | 先写周期指标/样本，再写 `period_closed`，最后按 7 天清理；样本未写成功不删 |
 | 超期候选 | pending 超 7 天转 `expired`；quarantined / withdrawn 先入样本再删，不再是「永不 GC」 |
 | 护栏 | hooks 只读；巡检只报不删；备份未确认有效则零删除 |
