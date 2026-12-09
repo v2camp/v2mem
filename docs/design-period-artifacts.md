@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 周期产物与 7 天中间数据（design-period-artifacts）
 
 > **定位**：回答「最终留下什么、周期文件长什么样、其余数据什么时候删」。

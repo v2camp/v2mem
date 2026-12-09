@@ -428,3 +428,26 @@ func TestExpandHomeForms(t *testing.T) {
 		}
 	}
 }
+
+func TestAllHarnessesExposeSkillDirAndMCPMode(t *testing.T) {
+	for _, h := range All() {
+		if h.SkillDir() == "" {
+			t.Errorf("%s has empty SkillDir", h.Name)
+		}
+		if mode := h.MCPMode(); mode != "json" && mode != "manual" {
+			t.Errorf("%s MCPMode = %q", h.Name, mode)
+		}
+	}
+}
+
+func TestHarnessDerivedFieldsEdgeCases(t *testing.T) {
+	if got := (Harness{}).SkillDir(); got != "" {
+		t.Fatalf("empty harness SkillDir = %q", got)
+	}
+	if got := (Harness{Name: "claude"}).MCPMode(); got != "manual" {
+		t.Fatalf("claude MCPMode = %q", got)
+	}
+	if got := (Harness{Name: "cursor"}).MCPMode(); got != "json" {
+		t.Fatalf("cursor MCPMode = %q", got)
+	}
+}

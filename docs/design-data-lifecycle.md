@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 数据动线与统一维护（design-data-lifecycle）
 
 > **定位**：回答「每一份存储从准入到准出的动线是什么、如何自动闭环、保留与超期怎么定义」。

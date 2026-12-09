@@ -12,15 +12,16 @@ import (
 	"time"
 
 	"github.com/v2camp/v2mem/internal/distill"
+	"github.com/v2camp/v2mem/internal/pipeline"
 )
 
-// mem setup：零填写地把本机已登录的 harness CLI 配成判定器与蒸馏的模型来源。
+// mem setup：零填写地把本机已登录的 harness CLI 配成批量提炼的模型来源。
 //
 // 权限边界（spec §5/§6/§7）：
 //   - 只读/写 ~/.v2mem/model.json；不打开库、不写 hooks / MCP / memories / candidates、
 //     不启动常驻进程。
-//   - 写盘前必须 dry-run 通过：judge 合成候选能过 parseJudgeVerdicts、蒸馏真实 prompt
-//     能过 ParseFacts。模板 argv 未实测，dry-run 是唯一的硬闸门，不得放宽。
+//   - 写盘前必须 dry-run 通过：真实提炼提示词能被模型回答，且回答能过 pipeline.ParseFacts。
+//     模板 argv 未实测，dry-run 是唯一的硬闸门，不得放宽。
 //   - 用户主动执行本命令构成外发授权，但必须当场告知外发范围与回退命令。
 const (
 	setupDryRunTimeout = 60 * time.Second
@@ -30,8 +31,8 @@ const (
 // setupNotice 是写盘成功后必须打印的告知（不是提问）。
 // 不再指路已删除的 `mem judge --stats`：flag 已不存在，统计只看 mem review stats。
 func setupNotice(name, tag string) string {
-	return fmt.Sprintf(`已将判定器与蒸馏的模型来源设为 %s（%s）。
-judge 的候选正文与蒸馏的观测摘要会发往该 CLI 所连的远端模型；本机不另存副本。
+	return fmt.Sprintf(`已将批量提炼的模型来源设为 %s（%s）。
+pending 候选的正文会发往该 CLI 所连的远端模型；本机不另存副本。
 
 %s回退：mem setup --undo。
 `, name, tag, autoSpawnNotice())
@@ -42,11 +43,9 @@ judge 的候选正文与蒸馏的观测摘要会发往该 CLI 所连的远端模
 // 所以文案不能再宣称「影子」。宿主钩子不继承 shell 环境，关闭方式以写进
 // model.json 的命令为主，环境变量为辅。
 func autoSpawnNotice() string {
-	return "自动判定已开启：最老 pending 达到 1 天时，会话结束后台跑一次 judge；" +
-		"会自动 accept/reject，accept 写入未审核记忆（不等于已验收）。\n" +
-		"复核：mem review ls 逐条 confirm/correct/withdraw；整批回退先跑 " +
-		"mem review rollback --model-tag <tag> --dry-run 核对 matched/skipped。\n" +
-		"关闭自动判定：mem setup --mode off；临时关闭可设 MEM_NO_AUTOMATION=1（仅判定可设 MEM_JUDGE_SPAWN=0）。\n"
+	return "自动提炼已开启：pending 满 3 条、或最老一条等待满 2 小时时，下一次 Hook 调用模型提炼；\n" +
+		"结果写入 memory.md（未审核记忆，不等于已验收），无法提炼的候选进入淘汰区。\n" +
+		"查看：mem status；关闭：mem setup --mode off 或临时设 MEM_NO_AUTOMATION=1。\n"
 }
 
 // noHeadlessHint 点名「本机装了、但已知不能当非交互后端」的 CLI。
@@ -130,7 +129,7 @@ func cmdSetup(args []string) error {
 		if err := distill.SaveModelConfig(path, next); err != nil {
 			return err
 		}
-		fmt.Printf("已关闭判定器与蒸馏的模型来源（mode=off），积压自动判定同时关闭。\n回退：mem setup --undo。\n")
+		fmt.Printf("已关闭模型来源（mode=off），自动提炼同时关闭。\n回退：mem setup --undo。\n")
 		return nil
 	case "api":
 		// 流程第 1 步：没有 model.json 就先建一个空壳（0600），后续只往这个文件里存密钥。
@@ -161,7 +160,7 @@ func cmdSetup(args []string) error {
 		if err := distill.SaveModelConfig(path, next); err != nil {
 			return err
 		}
-		fmt.Printf("已将模型来源切换为 API：%s / %s。\n密钥只写入 %s（0600），不经命令行参数或环境变量传入。\n%s回退：mem setup --undo。\n",
+		fmt.Printf("已将批量提炼的模型来源切换为 API：%s / %s。\n密钥只写入 %s（0600），不经命令行参数或环境变量传入。\n%s回退：mem setup --undo。\n",
 			next.Provider, next.Model, path, autoSpawnNotice())
 		return nil
 	}
@@ -175,7 +174,7 @@ func cmdSetup(args []string) error {
 	// （argv 未实测），此时换下一个，而不是让用户手工排查。
 	candidates := distill.ProbeAll()
 	if len(candidates) == 0 {
-		msg := fmt.Sprintf("没有探测到可用的 CLI（白名单：%s）。判定器与蒸馏的模型来源未改变。", strings.Join(distill.CLIWhitelist(), " / "))
+		msg := fmt.Sprintf("没有探测到可用的 CLI（白名单：%s）。批量提炼的模型来源未改变。", strings.Join(distill.CLIWhitelist(), " / "))
 		msg += noHeadlessHint()
 		if *mode == "cli" {
 			return errors.New(msg + "\n装了其中任一个后重跑 mem setup，或改用 mem setup --mode api / --mode off。")
@@ -222,10 +221,8 @@ func cmdSetup(args []string) error {
 	return nil
 }
 
-// verifySetupCLI 是写盘前的硬闸门：同一份配置下跑通 judge 与 distill 两条真实路径。
-//
-// judge 用合成候选（正文含「候选」，与真实 prompt 同形），蒸馏用一条真实形状的观测。
-// 只要任一环节解析不了，就说明模板 argv 或输出格式不合约，该候选不得写盘。
+// verifySetupCLI 是写盘前的硬闸门：用**真实批量提炼提示词**打一次模型，
+// 要求返回值能被 pipeline.ParseFacts 吃下。模板 argv 或输出格式不合约时不得写盘。
 func verifySetupCLI(name, tag string) error {
 	opt := distill.Options{CLI: name, ModelTag: tag, Timeout: setupDryRunTimeout}
 	complete, _, err := distill.PromptCompleter(opt)
@@ -235,27 +232,12 @@ func verifySetupCLI(name, tag string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), setupDryRunTimeout)
 	defer cancel()
-	raw, err := complete(ctx, fmt.Sprintf(judgePrompt,
-		`[{"id":"aaaaaaaa","kind":"fact","scope":"project","project":"setup","content":"测试候选"}]`))
+	raw, err := complete(ctx, pipeline.ProbePrompt())
 	if err != nil {
-		return fmt.Errorf("judge dry-run 调用失败: %w", err)
+		return fmt.Errorf("提炼 dry-run 调用失败: %w", err)
 	}
-	if _, err := parseJudgeVerdicts(raw); err != nil {
-		return fmt.Errorf("judge dry-run 输出不可解析: %w；原始响应: %s", err, setupRawSnippet(raw))
-	}
-
-	// 观测要足够明确：模型面对「偏好：默认使用短句。」这类弱信号时可能回一段
-	// 散文式说明而不是空行或 JSON，于是合法的 dry-run 也会报 ErrBadResponse。
-	out := distill.Run([]distill.Observation{
-		{ID: "setup", Event: "user-prompt", Summary: "我偏好所有回复都用短句，不要长段落；每次代码改动后都要跑测试。"},
-	}, distill.Options{CLI: name, ModelTag: tag, Timeout: setupDryRunTimeout})
-	// empty 是合法 0 条，只有 fail（模型没起来 / 响应坏）才算验证失败。
-	if out.Failed() {
-		msg := fmt.Sprintf("distill dry-run 失败: %s", out.Error)
-		if raw := setupRawSnippet(out.Raw); raw != "" {
-			msg += "；原始响应: " + raw
-		}
-		return errors.New(msg)
+	if _, err := pipeline.ParseFacts(raw); err != nil {
+		return fmt.Errorf("提炼 dry-run 输出不可解析: %w；原始响应: %s", err, setupRawSnippet(raw))
 	}
 	return nil
 }
@@ -329,7 +311,7 @@ func apiConfigFromModelJSON(path string, cfg distill.ModelConfig, flagProvider s
 	return next, nil
 }
 
-// dryRunAPIConfig 用真实 judge prompt 打一次 API，验证 key / 端点 / 模型三者可用，
+// dryRunAPIConfig 用真实批量提炼提示词打一次 API，验证 key / 端点 / 模型三者可用，
 // 并且返回值能被现有解析器吃下。Getenv 显式返回空：dry-run 也不得借环境变量补 key。
 func dryRunAPIConfig(cfg distill.ModelConfig) error {
 	complete, name, err := distill.PromptCompleter(distill.Options{
@@ -345,13 +327,12 @@ func dryRunAPIConfig(cfg distill.ModelConfig) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), setupDryRunTimeout)
 	defer cancel()
-	raw, err := complete(ctx, fmt.Sprintf(judgePrompt,
-		`[{"id":"aaaaaaaa","kind":"fact","scope":"project","project":"setup","content":"测试候选"}]`))
+	raw, err := complete(ctx, pipeline.ProbePrompt())
 	if err != nil {
 		return fmt.Errorf("%s 调用失败: %w", name, err)
 	}
-	if _, err := parseJudgeVerdicts(raw); err != nil {
-		return fmt.Errorf("输出不可解析: %w（原文前 200 字节：%s）", err, truncateRunes(raw, 200))
+	if _, err := pipeline.ParseFacts(raw); err != nil {
+		return fmt.Errorf("输出不可解析: %w（原文前 200 字节：%s）", err, setupRawSnippet(raw))
 	}
 	return nil
 }
@@ -394,7 +375,7 @@ func printSetupStatus(path string) error {
 	if cfg.Mode == "" || cfg.Mode == "off" {
 		fmt.Println("下一步：mem setup 配置模型来源（--dry-run 只验证不写盘）。")
 	} else {
-		fmt.Println("下一步：mem review ls 复核自动采纳的记忆；整批回退先跑 mem review rollback --model-tag <tag> --dry-run 核对。")
+		fmt.Println("下一步：mem status 看沉淀与淘汰；候选/淘汰区用 MCP 工具 mem 的 eviction action 查看。")
 	}
 	return nil
 }
@@ -412,7 +393,7 @@ func undoSetupConfig(path string) error {
 	bak := path + setupBackupSuffix
 	b, err := os.ReadFile(bak)
 	if errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("没有可回退的备份（%s 不存在）；要关闭判定器与蒸馏可用 mem setup --mode off", bak)
+		return fmt.Errorf("没有可回退的备份（%s 不存在）；要关闭自动提炼可用 mem setup --mode off", bak)
 	}
 	if err != nil {
 		return err
