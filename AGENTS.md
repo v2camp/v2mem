@@ -59,3 +59,24 @@ curl 发布版或 `make install` 落地的是真实文件，重建仓库不影�
 3. **不在正文里整段内嵌大文件内容**：引述他人、粘贴日志/数据、复述其他文档时，指向原文路径，不要拷贝整段。
 4. **路径引用保持可点击**：新增或移动文档后在 README 更新相对链接，避免死链。
 5. **新增文档先登记**：新建 `docs/*.md` 时，同步在 README「文档分工」表登记用途，并先确认没有重复的同主题文档。
+
+
+
+- Agent Skills（一个文件夹 + `SKILL.md`）已是开放标准，2025-12 发布、2026-10 捐给 Linux 基金会 AAIF。但规范**不规定安装目录**，所以各家扫描路径各不相同。
+- `.agents/skills/` 是规范官方客户端指南承认的「广泛采用的跨客户端惯例」，多数主流工具已原生支持。
+- **Claude Code 是主流里最显眼的例外**：只读 `.claude/skills/`，不读 `.agents/skills/`——尽管这个标准正是 Anthropic 发起的。
+- VS Code/Copilot 要按 harness 分开看，不能笼统说「支持」。
+
+## 逐工具对照
+
+| 工具 | 项目级 skills 目录 | 原生读 `.agents/skills/` | 关键细节 |
+|---|---|---|---|
+| **Claude Code** | `.claude/skills/` | ❌ | 另有 `~/.claude/skills/`、插件、托管设置、`--add-dir`；**官方支持目录 symlink**，多位置指向同一目标只加载一次 |
+| **Codex (CLI/IDE)** | `.agents/skills/` | ✅ | 从 `$CWD` 逐级向上扫到 repo root；用户级 `~/.agents/skills/`、管理员 `/etc/codex/skills`；同名不合并、跟随软链 |
+| **Cursor** | `.cursor/skills/` + `.agents/skills/` | ✅ | 兼容 `.claude/`、`.codex/`；子目录 skill 自动限定作用域，支持 `paths` frontmatter |
+| **Gemini CLI** | `.gemini/skills/` + `.agents/skills/` | ✅ | 同名时 `.agents/` 优先于 `.gemini/` |
+| **VS Code / Copilot** | Copilot: `.github/skills/`；Claude: `.claude/skills/`；Codex: `.agents/skills/` | ⚠️ 部分 | 按所选 harness 分家；已弃用的 Local harness（2027-02 移除）才同时读 `.claude/` 和 `.agents/` |
+| **OpenCode** | `.opencode/skills/` + `.claude/` + `.agents/` | ✅ | 需模型调用内置 `skill` 工具 |
+| **Zed** | `.agents/skills/` | ✅ | 只在受信任 worktree 加载 |
+| **Windsurf / Devin** | `.windsurf/skills/`、`.devin/skills/`、`.agents/skills/` | ✅ | 旧目录仍在兼容 |
+| **WorkBuddy** | `.workbuddy/skills/`（CLI 文档写 `.codebuddy/skills/`） | ❌ | 当前会话按 `.workbuddy/skills/` 加载项目 skill |
