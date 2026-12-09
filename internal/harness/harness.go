@@ -136,6 +136,30 @@ type Harness struct {
 	HookStyle string `json:"hook_style,omitempty"`
 }
 
+// SkillDir returns the conventional project/user skill directory derived from
+// the first global config file. Empty when a harness has no file-based config.
+func (h Harness) SkillDir() string {
+	if len(h.GlobalConfig) == 0 {
+		return ""
+	}
+	cfg := ExpandHome(h.GlobalConfig[0])
+	if cfg == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(cfg), "skills")
+}
+
+// MCPMode documents how a harness accepts MCP registration. "json" means a
+// JSON config file can be written; "manual" means the host panel/CLI must do it.
+func (h Harness) MCPMode() string {
+	switch h.Name {
+	case "workbuddy", "cursor":
+		return "json"
+	default:
+		return "manual"
+	}
+}
+
 // registry 是全部已知 harness。顺序即展示顺序。
 var registry = []Harness{
 	{

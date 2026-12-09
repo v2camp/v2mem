@@ -58,7 +58,10 @@ new_home() {
 #!/usr/bin/env bash
 case "${1:-}" in
   help) echo "usage"; exit 0 ;;
-  stats) echo "总条数 0"; exit 0 ;;
+  status)
+    if [ "${MEM_STATUS_FAIL:-0}" = 1 ]; then exit 1; fi
+    if [ -n "${MEM_STATUS_JSON:-}" ]; then printf '%s\n' "$MEM_STATUS_JSON"; else echo "沉淀 0 ｜ 命中 0 ｜ 淘汰 0"; fi
+    exit 0 ;;
   harness) [ -f "$HOME/.harness.json" ] && cat "$HOME/.harness.json" || echo '[]'; exit 0 ;;
 esac
 exit 1
@@ -304,33 +307,14 @@ jq -n --arg c "$H/bin/mem" '{mcpServers: {v2mem: {command: $c, args: ["mcp"]}}}'
 OUT="$(run --harness traecode)"
 expect_has "T23 C3 读取 Trae MCP" 'PASS C3.*Trae CN' "$OUT"
 
-# ---------- T21 --runtime 转述 watch ----------
+# ---------- T21 --runtime 读 mem status ----------
 new_home d1
 write_hooks 4
-mkdir -p "$H/scripts"
-cp "$SCRIPT" "$H/scripts/verify-install.sh"
-cat >"$H/scripts/watch-v2mem.sh" <<'W'
-#!/usr/bin/env bash
-exit 0
-W
-OUT="$(HOME="$H" PATH="$H/bin:$BASE_PATH" MEM_BIN="$H/bin/mem" V2MEM_DIR="$H/.v2mem" \
-	WORKBUDDY_CONFIG_DIR="$H/.workbuddy" GOPATH="$H/go" bash "$H/scripts/verify-install.sh" --harness workbuddy --runtime 2>&1)"
+OUT="$(MEM_STATUS_JSON='{"index":"ready","model":"ready"}' run --harness workbuddy --runtime)"
 expect_has "T21 runtime PASS" 'PASS D1' "$OUT"
-cat >"$H/scripts/watch-v2mem.sh" <<'W'
-#!/usr/bin/env bash
-echo "WARN R2 命中率低"
-exit 0
-W
-OUT="$(HOME="$H" PATH="$H/bin:$BASE_PATH" MEM_BIN="$H/bin/mem" V2MEM_DIR="$H/.v2mem" \
-	WORKBUDDY_CONFIG_DIR="$H/.workbuddy" GOPATH="$H/go" bash "$H/scripts/verify-install.sh" --harness workbuddy --runtime 2>&1)"
+OUT="$(MEM_STATUS_JSON='{"index":"ready","model":"off"}' run --harness workbuddy --runtime)"
 expect_has "T21 runtime WARN" 'WARN D1' "$OUT"
-cat >"$H/scripts/watch-v2mem.sh" <<'W'
-#!/usr/bin/env bash
-echo "FAIL R1 无事件"
-exit 1
-W
-OUT="$(HOME="$H" PATH="$H/bin:$BASE_PATH" MEM_BIN="$H/bin/mem" V2MEM_DIR="$H/.v2mem" \
-	WORKBUDDY_CONFIG_DIR="$H/.workbuddy" GOPATH="$H/go" bash "$H/scripts/verify-install.sh" --harness workbuddy --runtime 2>&1)"
+OUT="$(MEM_STATUS_FAIL=1 run --harness workbuddy --runtime)"
 expect_has "T21 runtime FAIL" 'FAIL D1' "$OUT"
 
 # ---------- 汇总 ----------

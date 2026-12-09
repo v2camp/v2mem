@@ -23,9 +23,7 @@ import (
 
 // cmdUninstall 卸载钩子。与 init 对称：--harness 指定工具，--all 全部处理。
 func cmdUninstall(args []string) error {
-	var c common
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
-	c.register(fs)
 	harnessFlag := fs.String("harness", "", "要卸载的工具，逗号分隔")
 	all := fs.Bool("all", false, "处理全部工具")
 	project := fs.String("project", "", "该目录的项目级配置（默认用户级）")

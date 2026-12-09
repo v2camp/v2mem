@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 实验：工程记忆覆盖度对检索注入的影响
 
 > **问题**：某个工程（`training-products`）的检索命中率长期为 0，是检索实现不行，还是该工程在库里

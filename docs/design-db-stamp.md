@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # 数据库写入者版本戳与降级守卫
 
 ## 为什么需要

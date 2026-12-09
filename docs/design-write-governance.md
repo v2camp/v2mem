@@ -1,3 +1,6 @@
+> **历史文档**：本文描述 v2mem 0.1 的 SQLite 主库架构，相关代码已在 0.2 删除。
+> 当前实现见 [DESIGN.md](./DESIGN.md)、[VALUE.md](./VALUE.md) 与 [README.md](../README.md)。
+
 # design-write-governance：写侧治理与短/跨会话记忆分配
 
 > 关联设计索引：见 [`docs/DESIGN.md`](./DESIGN.md)。

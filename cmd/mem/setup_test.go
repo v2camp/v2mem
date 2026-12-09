@@ -19,8 +19,8 @@ const setupCLIStub = `#!/bin/sh
 case "$1" in --version) echo "1.2.3"; exit 0 ;; esac
 in=$(/bin/cat)
 case "$in" in
-  *"候选"*) echo '[{"id":"aaaaaaaa","verdict":"reject","reason":"process_narrative"}]' ;;
-  *) echo '{"kind":"preference","content":"默认短句","salience":0.6,"obs_ids":["setup"]}' ;;
+  *"setup"*) echo '[{"id":"setup","facts":["默认短句"]}]' ;;
+  *) echo '[{"id":"setup","facts":["默认短句"]}]' ;;
 esac
 `
 
@@ -50,8 +50,7 @@ func TestSetupWritesCLIAndNotice(t *testing.T) {
 case "$1" in --version) echo "1.2.3"; exit 0 ;; esac
 in=$(/bin/cat)
 case "$in" in
-  *"候选"*) echo '[{"id":"aaaaaaaa","verdict":"reject","reason":"process_narrative"}]' ;;
-  *) echo '{"kind":"preference","content":"默认短句","salience":0.6,"obs_ids":["setup"]}' ;;
+  *) echo '[{"id":"setup","facts":["默认短句"]}]' ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
@@ -88,28 +87,27 @@ func TestSetupNoticeMentionsScope(t *testing.T) {
 	}
 }
 
-// Task 12：告知必须描述真实行为 —— 自动 judge 带 apply 开关，会 accept/reject
-// 并写入未审核记忆；不再宣称影子，也不再指路已退役的 `mem judge --stats`。
+// 告知必须描述真实行为：批量提炼写 memory.md（未审核）、失败进淘汰区，
+// 并给出关闭方式；不得再指路已删除的 review/judge 命令。
 func TestSetupNoticeDescribesApplySemantics(t *testing.T) {
 	notice := setupNotice("claude", "claude@1+tpl1")
 	for _, want := range []string{
-		"accept/reject", "未审核",
-		"mem review ls", "mem review rollback --model-tag",
+		"未审核", "memory.md", "淘汰区",
 		"mem setup --mode off", "MEM_NO_AUTOMATION=1",
 	} {
 		if !strings.Contains(notice, want) {
 			t.Errorf("setupNotice 应包含 %q，got:\n%s", want, notice)
 		}
 	}
-	for _, bad := range []string{"mem judge --stats", "影子"} {
+	for _, bad := range []string{"mem review", "mem judge", "影子"} {
 		if strings.Contains(notice, bad) {
 			t.Errorf("setupNotice 不得再出现 %q，got:\n%s", bad, notice)
 		}
 	}
 }
 
-// 状态页的「下一步」同样只能指向复核/回退，不能指向退役命令。
-func TestSetupStatusNextStepPointsToReview(t *testing.T) {
+// 状态页的「下一步」只能指向现存命令。
+func TestSetupStatusNextStepPointsToStatus(t *testing.T) {
 	p := setupHome(t)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
@@ -121,13 +119,13 @@ func TestSetupStatusNextStepPointsToReview(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cmdSetup --status: %v", err)
 	}
-	for _, want := range []string{"mem review ls", "mem review rollback --model-tag"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("下一步应包含 %q，got:\n%s", want, out)
-		}
+	if !strings.Contains(out, "mem status") {
+		t.Errorf("下一步应指向 mem status，got:\n%s", out)
 	}
-	if strings.Contains(out, "mem judge --stats") {
-		t.Errorf("下一步不得指路退役命令，got:\n%s", out)
+	for _, bad := range []string{"mem review", "mem judge"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("下一步不得指路已删除命令 %q，got:\n%s", bad, out)
+		}
 	}
 }
 
@@ -513,7 +511,7 @@ func mustRead(t *testing.T, p string) string {
 	return string(b)
 }
 
-// 真实 dry-run 必须带着文件里的 key 打到 base_url，且能解析 judge 输出。
+// 真实 dry-run 必须带着文件里的 key 打到 base_url，且能解析提炼输出。
 func TestDryRunAPIConfigUsesStoredKey(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +519,7 @@ func TestDryRunAPIConfigUsesStoredKey(t *testing.T) {
 		if r.URL.Path != "/chat/completions" {
 			t.Errorf("路径不对: %s", r.URL.Path)
 		}
-		fmt.Fprint(w, `{"choices":[{"message":{"content":"[{\"id\":\"aaaaaaaa\",\"verdict\":\"reject\",\"reason\":\"process_narrative\"}]"}}]}`)
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"[{\"id\":\"setup\",\"facts\":[\"默认短句\"]}]"}}]}`)
 	}))
 	defer srv.Close()
 
@@ -583,15 +581,14 @@ func TestSetupModeCLIWithoutCLIErrors(t *testing.T) {
 func TestSetupFallsBackToSecondCLI(t *testing.T) {
 	p := setupHome(t)
 	dir := t.TempDir()
-	// claude 能报版本，但 prompt 一律非零退出 → judge dry-run 失败。
+	// claude 能报版本，但 prompt 一律非零退出 → 提炼 dry-run 失败。
 	bad := "#!/bin/sh\ncase \"$1\" in --version) echo \"1.0.0\"; exit 0 ;; esac\nexit 1\n"
 	// codex 同形脚本，prompt 按内容回合法 JSON。
 	good := `#!/bin/sh
 case "$1" in --version) echo "2.0.0"; exit 0 ;; esac
 in=$(/bin/cat)
 case "$in" in
-  *"候选"*) echo '[{"id":"aaaaaaaa","verdict":"reject","reason":"process_narrative"}]' ;;
-  *) echo '{"kind":"preference","content":"默认短句","salience":0.6,"obs_ids":["setup"]}' ;;
+  *) echo '[{"id":"setup","facts":["默认短句"]}]' ;;
 esac
 `
 	for name, body := range map[string]string{"claude": bad, "codex": good} {
@@ -717,14 +714,10 @@ func TestSetupMentionsNoHeadlessCLI(t *testing.T) {
 func TestSetupDryRunFailureShowsRawResponse(t *testing.T) {
 	setupHome(t)
 	dir := t.TempDir()
-	// judge 返回合法数组；distill 返回一段典型的「模型说话了但不是 JSON」的散文。
+	// 典型的「模型说话了但不是 JSON」的散文。
 	script := `#!/bin/sh
 case "$1" in --version) echo "1.2.3"; exit 0 ;; esac
-in=$(/bin/cat)
-case "$in" in
-  *"候选"*) echo '[{"id":"aaaaaaaa","verdict":"reject","reason":"process_narrative"}]' ;;
-  *) echo "Authentication required. Please use /login command to sign in to your account" ;;
-esac
+echo "Authentication required. Please use /login command to sign in to your account"
 `
 	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -758,18 +751,16 @@ echo "Authentication required. Please use /login command to sign in to your acco
 	}
 }
 
-// dry-run 的观测必须明确到模型有事实可抽；过弱的观测会让正常模型也回散文。
-func TestSetupDryRunUsesInformativeObservation(t *testing.T) {
-	p := setupHome(t)
+// dry-run 必须打真实提炼提示词：prompt 里要有候选正文、JSON 契约与 30 字限制。
+func TestSetupDryRunUsesRealPipelinePrompt(t *testing.T) {
+	setupHome(t)
 	dir := t.TempDir()
-	// 只有 prompt 里出现「跑测试」才回合法事实，否则回散文 —— 直接验证 dry-run 观测内容。
 	script := `#!/bin/sh
 case "$1" in --version) echo "1.2.3"; exit 0 ;; esac
 in=$(/bin/cat)
 case "$in" in
-  *"候选"*) echo '[{"id":"aaaaaaaa","verdict":"reject","reason":"process_narrative"}]' ;;
-  *"跑测试"*) echo '{"kind":"preference","content":"偏好短句","salience":0.6,"obs_ids":["setup"]}' ;;
-  *) echo "这条观测没有可抽取的事实。" ;;
+  *"我偏好所有回复都用短句"*) echo '[{"id":"setup","facts":["偏好短句"]}]' ;;
+  *) echo "prompt 与 pipeline.ProbePrompt 不一致" ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
@@ -777,16 +768,20 @@ esac
 	}
 	t.Setenv("PATH", dir)
 
-	if _, err := captureStdout(t, func() error { return cmdSetup(nil) }); err != nil {
+	out, err := captureStdout(t, func() error { return cmdSetup(nil) })
+	if err != nil {
 		t.Fatalf("cmdSetup: %v", err)
 	}
-	c, err := distill.LoadModelConfig(p)
-	if err != nil || c.Mode != "cli" {
-		t.Fatalf("dry-run 观测应可产出事实并写盘，got %+v err=%v", c, err)
+	if strings.Contains(out, "不一致") {
+		t.Fatalf("dry-run 未使用真实提炼提示词:\n%s", out)
+	}
+	if !strings.Contains(out, "会发往") {
+		t.Fatalf("应写盘并告知外发范围:\n%s", out)
 	}
 }
 
 // setup 配好模型后必须同时打开自动触发，并把「怎么开、怎么关」讲清楚：
+// 只说「默认关（环境变量未设 1）」是死路 —— 宿主钩子不继承 shell 的 export。
 // 只说「默认关（环境变量未设 1）」是死路 —— 宿主钩子不继承 shell 的 export。
 func TestSetupEnablesAutoSpawnAndExplainsIt(t *testing.T) {
 	p := setupHome(t)
@@ -800,12 +795,12 @@ func TestSetupEnablesAutoSpawnAndExplainsIt(t *testing.T) {
 	if err != nil || c.AutoSpawn == nil || !*c.AutoSpawn {
 		t.Fatalf("setup 成功后应写入 auto_spawn=true，got %+v err=%v", c, err)
 	}
-	for _, want := range []string{"已开启", "关闭", "mem setup --mode off", "accept/reject", "未审核", "mem review ls", "mem review rollback --model-tag"} {
+	for _, want := range []string{"已开启", "关闭", "mem setup --mode off", "未审核", "淘汰区", "MEM_NO_AUTOMATION=1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("告知应包含 %q，got:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "影子") || strings.Contains(out, "mem judge --stats") {
+	if strings.Contains(out, "影子") || strings.Contains(out, "mem review") || strings.Contains(out, "mem judge") {
 		t.Errorf("告知不得再宣称影子或指路退役命令，got:\n%s", out)
 	}
 	if strings.Contains(out, "MEM_JUDGE_SPAWN 未设 1") {

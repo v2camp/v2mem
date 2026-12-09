@@ -139,9 +139,7 @@ HARNESS_JSON=""
 HAS_JQ=0
 if command -v jq >/dev/null 2>&1; then
 	HAS_JQ=1
-	if [ -n "$MEM_BIN" ]; then
 		HARNESS_JSON="$("$MEM_BIN" harness --json 2>/dev/null || true)"
-	fi
 fi
 
 if [ "$HAS_JQ" -eq 1 ] && printf '%s' "$HARNESS_JSON" | jq -e 'type == "array"' >/dev/null 2>&1; then
@@ -317,10 +315,10 @@ if [ -z "$BIN_PATH" ]; then
 elif ! "$BIN_PATH" help >/dev/null 2>&1; then
 	add A1 FAIL "mem 不可执行" "$BIN_PATH help 返回非 0"
 elif [ -f "$V2MEM_DIR/mem.db" ]; then
-	if _err="$("$BIN_PATH" stats 2>&1 >/dev/null)"; then
-		add A1 PASS "mem 可执行、库可读" "$BIN_PATH"
+	if _err="$("$BIN_PATH" status 2>&1 >/dev/null)"; then
+		add A1 PASS "mem 可执行、状态可读" "$BIN_PATH"
 	else
-		add A1 FAIL "mem stats 失败" "$(printf '%s' "$_err" | head -1)；若提示库版本高于二进制，升级 mem"
+		add A1 FAIL "mem status 失败" "$(printf '%s' "$_err" | head -1)；若提示索引损坏，重跑 mem init"
 	fi
 else
 	add A1 PASS "mem 可执行；库尚未创建" "$BIN_PATH"
@@ -700,19 +698,21 @@ fi
 # ---------- D. 运行态 ----------
 if [ "$RUNTIME" -eq 0 ]; then
 	add D1 INFO "未启用 --runtime" "需要稳态判据时加 --runtime"
+elif [ -z "$BIN_PATH" ]; then
+	add D1 FAIL "无 mem 可执行" "无法读取运行态"
 else
-	_watch="$(dirname "$0")/watch-v2mem.sh"
-	if [ ! -f "$_watch" ]; then
-		add D1 INFO "找不到 watch-v2mem.sh" "$_watch"
+	_status="$("$BIN_PATH" status --json 2>/dev/null || true)"
+	if [ -z "$_status" ]; then
+		add D1 FAIL "mem status 不可读" "索引或配置损坏；重跑 mem init"
 	else
-		_out="$(bash "$_watch" --window "$WINDOW" --quiet 2>&1)"
-		_rc=$?
-		if [ "$_rc" -eq 0 ] && [ -z "$_out" ]; then
-			add D1 PASS "运行态无 FAIL/WARN" "窗口 ${WINDOW}"
-		elif [ "$_rc" -eq 0 ]; then
-			add D1 WARN "运行态有 WARN" "$(printf '%s' "$_out" | head -3 | tr '\n' ' ')"
+		_index="$(printf '%s' "$_status" | jq -r '.index // empty' 2>/dev/null)"
+		_model="$(printf '%s' "$_status" | jq -r '.model // empty' 2>/dev/null)"
+		if [ "$_index" = "ready" ] && [ "$_model" = "ready" ]; then
+			add D1 PASS "索引与模型就绪" "index=ready model=ready"
+		elif [ "$_index" = "ready" ]; then
+			add D1 WARN "模型未就绪" "index=ready model=${_model:-unknown}；候选会留在 pending"
 		else
-			add D1 FAIL "运行态有 FAIL" "$(printf '%s' "$_out" | head -3 | tr '\n' ' ')"
+			add D1 WARN "索引未就绪" "index=${_index:-unknown}；首次提炼或迁移后生成"
 		fi
 	fi
 fi
