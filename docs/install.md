@@ -158,17 +158,17 @@ bash scripts/verify-install.sh --harness <宿主> --runtime --window 12h   # 追
 完成判据：无 `FAIL`。`WARN` 按条目处理：MCP 未批准去开面板，多份 mem 收敛来源，
 事件数不足重跑 `mem init`。`INFO` 只表示当前不构成判据。
 
-### S5.1 定时任务（可选）
+### S5.1 按需观测（不配置定时任务）
 
-装完后配置两个**分开**的定时任务，不要混跑：
+不要求 12h / 24h 定时巡检与维护。需要体检时手工执行：
 
 ```bash
 scripts/watch-v2mem.sh --window 12h   # 只读巡检：只报判据，正文零写
 mem maintain --stage=close            # 写作业：写周期文件，再清 7 天前的中间数据
 ```
 
-每 12h 各跑一次。巡检脚本正文不得出现写子命令；周期关闭单独授权。无会话时由
-`mem maintain --stage=close` 定时补跑。产物在 `<db 目录>/periods/`：
+两者分开执行，不要混跑；巡检脚本正文不得出现写子命令，周期关闭单独授权。无会话时由
+人工补跑 `mem maintain --stage=close`。产物在 `<db 目录>/periods/`：
 `<period>.metrics.md` 留 8 个周期、`<period>.samples.md` 留 4 个周期；其余中间数据
 最多保留 7 天，记忆内容不按 7 天删除。口径见 [`design-period-artifacts.md`](./design-period-artifacts.md)。
 

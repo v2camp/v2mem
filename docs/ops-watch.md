@@ -13,7 +13,7 @@
 |:---|:---|:---|:---|
 | **A 安装校验** | 首次 / 换机 / 升级 WorkBuddy 或 mem 之后 | 钩子写入、MCP 批准、库可读写 | 人工一次，或 `watch-v2mem.sh` 的 I 组 |
 | **B 稳态运行** | 每次会话，自动 | 不需要判据——设计了就不该干预 | 宿主事件触发，代码强制 |
-| **C 定期观测** | 每 12h | 第 3 节的 R 组判据 | 定时任务跑脚本 |
+| **C 按需观测** | 需要体检时 | 第 3 节的 R 组判据 | 人工跑脚本，不设定时任务 |
 
 **B 阶段"自动运行"的含义**：用户与 Agent 都不需要记得「该记了 / 该查了」。
 `SessionStart` 注入类码表，`UserPromptSubmit` 按 query 检索并顺带落一条 `user-prompt` 证据，
@@ -321,10 +321,10 @@ mem eval activity --since 12h   # 窗口用量视图 + 空命中查询清单
 - **R16 的 24h 与「不设 FAIL」（2026-11-25 S8 新增）**：阈值不是新定的——S4 已经把
   `open_bundles` / `last_maintain_ok_age_seconds` / `bundles_isolated` 暴露在
   `mem stats --json` 的 `backlog` 里（口径见 `design-data-lifecycle.md` §3.2），
-  缺的只是一条把三者合成判级的判据。**24h = 巡检窗口 12h × 2**：一个窗口没跑完
-  （宿主休眠、维护被预算截断）属正常，连续两个窗口（24h）仍没有成功维护才是
-  「无人值守断了」。12h 是 `scripts/watch-v2mem.sh` 的默认调度间隔（§6），
-  与它对齐而不是另立一个数字。
+  缺的只是一条把三者合成判级的判据。**24h 表示跨两轮观测窗口**：一轮没跑完
+  （宿主休眠、维护被预算截断）属正常，跨两轮（24h）仍没有成功维护才是
+  「无人值守断了」。12h 是 `scripts/watch-v2mem.sh` 的默认窗口长度（§6），
+  不是强制调度间隔；阈值沿用既有口径，不因取消定时任务而改判级。
   - **有积压但 24h 内维护成功判 PASS**：说明维护在跟，积压只是本轮没跑完；
     把它报成 WARN 会让「预算 20 条、队列 25 条」这种正常状态每个窗口都告警。
   - **隔离 > 0 单独 WARN**：`quarantined` 不会自动重放（§3.1「等人工」出口），
@@ -405,7 +405,7 @@ B 工程刚起步」不会被混算成一个 FAIL。
 
 ## 6. 调度与基线
 
-- 定时任务：每 12 小时跑 `scripts/watch-v2mem.sh --window 12h`。
+- 观测执行：按需手工跑 `scripts/watch-v2mem.sh --window 12h`，不配置 12h / 24h 定时任务。
 - 基线快照：`~/.v2mem/watch-state.json`（`{ts,total,window}`），供 R6 对比；首次跑记为 `INFO`。
 - 脚本**全程只读**：不写库、不改配置、不执行任何写子命令（`gc` / `maintain` / `accept` /
   `reject` / `consolidate` / `import` / `ingest`）。唯一写入是上述快照 `watch-state.json`。

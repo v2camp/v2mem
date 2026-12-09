@@ -31,9 +31,10 @@ curl 发布版或 `make install` 落地的是真实文件，重建仓库不影�
    （`native`，代码强制，不靠模型自觉）。
 2. **稳态运行不干预**：`SessionStart` 注入类码表、`UserPromptSubmit` 按 query 检索、`Stop`/`SessionEnd`
    落观测。不要为"让它记住"而手动塞上下文，也不要为"确认它在跑"而每轮查审计。
-3. **观测走定时任务**：在该机配置定时任务后每 12h 跑 `scripts/watch-v2mem.sh --window 12h`。只有 `FAIL` 需要人介入，
-   `WARN` 观察，`INFO` 忽略（冷启动期库 < 20 条时，R2/R4 按设计降级为 `INFO`）。
-   写侧另配每 12h 跑 `mem maintain --stage=close`（写周期文件并清 7 天中间数据），**不与只读巡检混跑**。
+3. **观测按需执行**：不配置 12h / 24h 定时巡检与维护任务。需要体检时手工跑
+   `scripts/watch-v2mem.sh --window 12h`；写侧 `mem maintain --stage=close` 按需手工执行，
+   **不与只读巡检混跑**。只有 `FAIL` 需要人介入，`WARN` 观察，`INFO` 忽略
+   （冷启动期库 < 20 条时，R2/R4 按设计降级为 `INFO`）。
 4. **判据错误自查**（以本仓库当前提交为准，发布版行为可能不同）：`session-start` 的 `empty` 恒为 false，
    只有 `prompt-submit` 的 `empty` 反映检索质量。
 

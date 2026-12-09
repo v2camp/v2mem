@@ -169,12 +169,12 @@ backup、spool/dead-letter、enhance 归档、`spawn.log` / audit 轮转——�
 
 ---
 
-## 8. 触发与定时任务
+## 8. 触发与按需补跑
 
 - **写侧触发**：`Stop` / `SessionEnd` 末尾按 **24h 冷却** detach 拉起
   `mem maintain --stage=close`；冷却状态在 `~/.v2mem/close-state.json`（不写库）。
   实现：[`cmd/mem/close_hook.go`](../cmd/mem/close_hook.go)。
-- **定时兜底**：无会话时由定时任务补跑 `mem maintain --stage=close`（写作业）。
+- **按需补跑**：无会话时由人工补跑 `mem maintain --stage=close`（写作业），不配置定时任务。
   它不能与只读巡检 `scripts/watch-v2mem.sh` 混跑：巡检正文必须零写子命令。
 - **总闸**：`MEM_NO_AUTOMATION=1` 同时关闭 proposal / judge / close 的自动拉起；
   手动执行命令不受影响。
